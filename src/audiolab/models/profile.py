@@ -43,9 +43,10 @@ class Headphone:
     id: str
     name: str
     connection_notes: str
+    apo_device_pattern: str = "all"
 
 
 HEADPHONES = (
-    Headphone("arctis_nova_7", "SteelSeries Arctis Nova 7", "USB wireless dongle or 3.5 mm wired"),
-    Headphone("momentum_5", "Sennheiser MOMENTUM 5 Wireless", "Bluetooth or wired connection"),
+    Headphone("arctis_nova_7", "SteelSeries Arctis Nova 7", "USB wireless dongle or 3.5 mm wired", "Arctis Nova 7"),
+    Headphone("momentum_5", "Sennheiser MOMENTUM 5 Wireless", "Bluetooth or wired connection", "MOMENTUM 5"),
 )

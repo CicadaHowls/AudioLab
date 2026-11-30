@@ -24,6 +24,14 @@ def test_merge_preserves_unmanaged_config_and_replaces_audio_lab_block():
     assert "Device: all\nStage: post-mix\nChannel: all" in changed
 
 
+def test_managed_block_is_scoped_to_selected_headset():
+    arctis = merge_managed_block("", EqualizerProfile("nova", "arctis_nova_7"))
+    momentum = merge_managed_block("", EqualizerProfile("momentum", "momentum_5"))
+    assert "Device: Arctis Nova 7" in arctis
+    assert "Device: MOMENTUM 5" in momentum
+    assert "Device: all" not in arctis + momentum
+
+
 def test_incomplete_audio_lab_markers_are_rejected():
     with pytest.raises(ValueError, match="incomplete AudioLab marker"):
         merge_managed_block(f"{BEGIN_MARKER}\n", EqualizerProfile("test", "device"))

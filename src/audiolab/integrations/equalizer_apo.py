@@ -2,7 +2,7 @@ from datetime import datetime
 import os
 from pathlib import Path
 import shutil
-from audiolab.models.profile import EqualizerProfile, GRAPHIC_FREQUENCIES
+from audiolab.models.profile import EqualizerProfile, GRAPHIC_FREQUENCIES, HEADPHONES
 from audiolab.services.storage import load_app_settings, save_app_settings
 
 BEGIN_MARKER = "# --- AudioLab managed EQ: START ---"
@@ -68,7 +68,9 @@ def export_config(profile: EqualizerProfile, path: Path) -> None:
 
 
 def managed_block(profile: EqualizerProfile) -> str:
-    scope = "Device: all\nStage: post-mix\nChannel: all\n"
+    pattern = next((headphone.apo_device_pattern for headphone in HEADPHONES
+                    if headphone.id == profile.device_id), "all")
+    scope = f"Device: {pattern}\nStage: post-mix\nChannel: all\n"
     return f"{BEGIN_MARKER}\n{scope}{render_config(profile).rstrip()}\n{END_MARKER}"
 
 

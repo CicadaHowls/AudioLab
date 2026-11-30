@@ -132,8 +132,8 @@ class AudioLabWindow(QMainWindow):
             answer = QMessageBox.question(
                 self, "Enable automatic game EQ?",
                 "AudioLab will detect saved game executables and update Equalizer APO "
-                "when one is running, then restore the previous profile when it closes. "
-                "The APO config can affect every output where APO is enabled. Continue?",
+                "for the selected headset when one is running, then restore the previous "
+                "profile when it closes. Continue?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if answer != QMessageBox.Yes:
                 self.auto_game_switch.blockSignals(True)
@@ -349,8 +349,8 @@ class AudioLabWindow(QMainWindow):
             self, "Apply profile to Equalizer APO?",
             f"AudioLab found this config:\n{config_path}\n\n"
             "It will back up the file and replace only its own marked section. "
-            "Other APO settings will be preserved. The config may apply to every output "
-            "where Equalizer APO is enabled. Continue?",
+            "Other APO settings will be preserved. The profile is scoped to the selected "
+            "headset using its Windows device name. Continue?",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if answer != QMessageBox.Yes:
             return
