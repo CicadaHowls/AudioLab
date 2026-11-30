@@ -9,6 +9,27 @@ def config_path() -> Path:
     return base / "AudioLab" / "profiles.json"
 
 
+def settings_path() -> Path:
+    return config_path().with_name("settings.json")
+
+
+def load_app_settings() -> dict:
+    path = settings_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_app_settings(settings: dict) -> None:
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+    temp.replace(path)
+
+
 class ProfileStore:
     def __init__(self, path: Path | None = None):
         self.path = path or config_path()

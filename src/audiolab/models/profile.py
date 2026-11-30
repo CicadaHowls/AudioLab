@@ -21,6 +21,7 @@ class EqualizerProfile:
     preamp_db: float = 0.0
     source: str = "manual"
     notes: str = ""
+    game_executable: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -33,6 +34,7 @@ class EqualizerProfile:
             graphic_gains=[float(v) for v in data.get("graphic_gains", [0.0] * 10)],
             parametric_bands=bands, preamp_db=float(data.get("preamp_db", 0.0)),
             source=str(data.get("source", "manual")), notes=str(data.get("notes", "")),
+            game_executable=str(data.get("game_executable", "")),
         )
 
 

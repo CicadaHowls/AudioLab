@@ -24,6 +24,8 @@ def test_game_profile_explains_limit():
 
 
 def test_open_world_rpg_profile_is_available():
-    result = make_game_profile("headset", "My RPG", "open_world_rpg")
+    result = make_game_profile("headset", "My RPG", "open_world_rpg", "game.exe")
     assert result.name == "My RPG - Open World RPG"
     assert result.source == "game_template"
+    assert result.game_executable == "game.exe"
+    assert EqualizerProfile.from_dict(result.to_dict()) == result

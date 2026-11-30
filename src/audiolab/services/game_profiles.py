@@ -15,9 +15,11 @@ _LABELS = {
     "balanced": "Balanced",
 }
 
-def make_game_profile(device_id: str, game_name: str, goal: str = "competitive") -> EqualizerProfile:
+def make_game_profile(device_id: str, game_name: str, goal: str = "competitive",
+                      game_executable: str = "") -> EqualizerProfile:
     if goal not in _PRESETS:
         raise ValueError(f"Unknown listening goal: {goal}")
     return EqualizerProfile(f"{game_name} - {_LABELS[goal]}", device_id,
                             [float(x) for x in _PRESETS[goal]], source="game_template",
-                            notes="Genre-based starting template; adjust by ear; not generated from live game audio.")
+                            notes="Genre-based starting template; adjust by ear; not generated from live game audio.",
+                            game_executable=game_executable.strip())

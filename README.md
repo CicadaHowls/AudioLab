@@ -27,6 +27,8 @@ Run the tests with `python -m pytest`.
 
 ## Current milestone
 
-AudioLab provides the UI, EQ model, local profile persistence, profile recommendations, guided personalization wizard, DSP chain, and Equalizer APO export. The Apply action looks for the APO main `config.txt` automatically, remembers a path selected manually, creates a backup, and changes only the AudioLab-marked section. This integration still relies on Equalizer APO for live Windows output; AudioLab's own DSP engine is not yet inserted into the system audio path.
+AudioLab provides the UI, EQ model, local profile persistence, profile recommendations, guided personalization wizard, DSP chain, and Equalizer APO export/application. The Apply action looks for the APO main `config.txt` automatically, remembers a path selected manually, creates a backup, and changes only the AudioLab-marked section. Optional game switching matches saved profile executable names against running Windows processes and updates the APO config when a match starts; it restores the previous profile after the game closes. This matches process names only and does not analyze live game audio. AudioLab's own DSP engine is not yet inserted into the system audio path.
 
 Settings live in `%APPDATA%\AudioLab\profiles.json` on Windows. Profiles are kept separate by headset and can be edited or saved as new profiles.
+
+To use automatic game switching, enter the game's executable name when creating a game profile, save the profile, and enable **Auto-switch game EQ**. Switching is opt-in because it can change the EQ on all outputs where Equalizer APO is enabled.

@@ -1,33 +1,19 @@
 from datetime import datetime
-import json
 import os
 from pathlib import Path
 import shutil
 from audiolab.models.profile import EqualizerProfile, GRAPHIC_FREQUENCIES
+from audiolab.services.storage import load_app_settings, save_app_settings
 
 BEGIN_MARKER = "# --- AudioLab managed EQ: START ---"
 END_MARKER = "# --- AudioLab managed EQ: END ---"
 
 
-def _settings_path() -> Path:
-    appdata = Path(os.environ.get("APPDATA", Path.home() / ".config"))
-    return appdata / "AudioLab" / "settings.json"
-
-
 def remember_config_path(config_path: Path) -> None:
     config_path = Path(config_path)
-    settings_path = _settings_path()
-    try:
-        settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        settings = {}
-    if not isinstance(settings, dict):
-        settings = {}
+    settings = load_app_settings()
     settings["equalizer_apo_config"] = str(config_path)
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = settings_path.with_suffix(".tmp")
-    temp_path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
-    os.replace(temp_path, settings_path)
+    save_app_settings(settings)
 
 
 def _valid_config(path: Path) -> bool:
@@ -36,15 +22,9 @@ def _valid_config(path: Path) -> bool:
 
 def discover_apo_config() -> Path | None:
     """Find the APO main config from saved preference, registry, or standard installs."""
-    settings_path = _settings_path()
-    try:
-        settings = json.loads(settings_path.read_text(encoding="utf-8"))
-        if isinstance(settings, dict):
-            saved = Path(settings.get("equalizer_apo_config", ""))
-            if _valid_config(saved):
-                return saved
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        pass
+    saved = Path(load_app_settings().get("equalizer_apo_config", ""))
+    if _valid_config(saved):
+        return saved
 
     candidates: list[Path] = []
     if os.name == "nt":
