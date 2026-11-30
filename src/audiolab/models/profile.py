@@ -1,0 +1,49 @@
+from dataclasses import asdict, dataclass, field
+
+
+GRAPHIC_FREQUENCIES = (31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
+
+
+@dataclass
+class PeakingBand:
+    frequency: float
+    gain_db: float = 0.0
+    q: float = 1.0
+    enabled: bool = True
+
+
+@dataclass
+class EqualizerProfile:
+    name: str
+    device_id: str
+    graphic_gains: list[float] = field(default_factory=lambda: [0.0] * 10)
+    parametric_bands: list[PeakingBand] = field(default_factory=list)
+    preamp_db: float = 0.0
+    source: str = "manual"
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "EqualizerProfile":
+        bands = [PeakingBand(**b) for b in data.get("parametric_bands", [])]
+        return cls(
+            name=str(data["name"]), device_id=str(data["device_id"]),
+            graphic_gains=[float(v) for v in data.get("graphic_gains", [0.0] * 10)],
+            parametric_bands=bands, preamp_db=float(data.get("preamp_db", 0.0)),
+            source=str(data.get("source", "manual")), notes=str(data.get("notes", "")),
+        )
+
+
+@dataclass(frozen=True)
+class Headphone:
+    id: str
+    name: str
+    connection_notes: str
+
+
+HEADPHONES = (
+    Headphone("arctis_nova_7", "SteelSeries Arctis Nova 7", "USB wireless dongle or 3.5 mm wired"),
+    Headphone("momentum_5", "Sennheiser MOMENTUM 5 Wireless", "Bluetooth or wired connection"),
+)

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "audiolab-equalizer"
+version = "0.1.0"
+description = "A quality-focused Windows headset equalizer"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26", "PySide6>=6.7"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pytest-qt>=4.4"]
+
+[project.scripts]
+audiolab = "audiolab.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+

@@ -1,0 +1,32 @@
+# AudioLab
+
+AudioLab is a Windows desktop equalizer for headphones, starting with the SteelSeries Arctis Nova 7 and Sennheiser MOMENTUM 5 Wireless. It uses its own floating-point DSP implementation and a PySide6 interface. Equalizer APO is an optional, temporary output bridge; AudioLab exports a configuration for review rather than silently changing system audio.
+
+## Architecture
+
+- `ui`: PySide6 window, simple graphic EQ and advanced parametric EQ.
+- `models` and `services`: device/profile definitions, persistence, calibration, and game-profile recommendations.
+- `dsp`: double-precision biquad filters and an EQ chain, independent of the interface.
+- `integrations`: Equalizer APO configuration export. Native Windows audio routing is a later milestone.
+
+The listening calibration plays each short tone at -3 dB, flat, and +3 dB for comparison. Your preference ratings create a conservative starting curve; this does not measure your hearing or produce a clinical audiogram. Choose the target headset as your Windows playback device before calibrating. The game helper creates editable starting profiles by category, including open-world RPG / story immersion. These are genre templates; automatic detection/analysis of a running game's audio is future work and requires per-application Windows capture/routing.
+
+## Windows setup
+
+Install Python 3.11 or newer, then in PowerShell from this folder:
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev]"
+python -m audiolab
+```
+
+Run the tests with `python -m pytest`.
+
+## Phase 1 scope
+
+This milestone provides the UI, EQ model, local profile persistence, profile recommendations, guided personalization wizard, DSP chain, and APO export. AudioLab DSP processing is available to Python callers, but this milestone does not yet insert the engine into live Windows audio. APO export is a bridge for applying a profile through Equalizer APO after you inspect and import the generated file.
+
+Settings live in `%APPDATA%\AudioLab\profiles.json` on Windows. Profiles are kept separate by headset and can be edited or saved as new profiles.
