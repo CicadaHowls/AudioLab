@@ -25,8 +25,8 @@ python -m audiolab
 
 Run the tests with `python -m pytest`.
 
-## Phase 1 scope
+## Current milestone
 
-This milestone provides the UI, EQ model, local profile persistence, profile recommendations, guided personalization wizard, DSP chain, and APO export. AudioLab DSP processing is available to Python callers, but this milestone does not yet insert the engine into live Windows audio. APO export is a bridge for applying a profile through Equalizer APO after you inspect and import the generated file.
+AudioLab provides the UI, EQ model, local profile persistence, profile recommendations, guided personalization wizard, DSP chain, and Equalizer APO export. The Apply action can update an existing APO `config.txt`: it makes a backup and changes only the AudioLab-marked section, preserving the rest of the configuration. This integration still relies on Equalizer APO for live Windows output; AudioLab's own DSP engine is not yet inserted into the system audio path.
 
 Settings live in `%APPDATA%\AudioLab\profiles.json` on Windows. Profiles are kept separate by headset and can be edited or saved as new profiles.

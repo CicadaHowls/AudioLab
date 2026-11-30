@@ -1,5 +1,4 @@
 import sys
-import tempfile
 from pathlib import Path
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -7,10 +6,10 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox, QFormLay
     QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QSlider,
     QStackedWidget, QVBoxLayout, QWidget, QLineEdit, QFileDialog)
 from audiolab.models.profile import EqualizerProfile, HEADPHONES, GRAPHIC_FREQUENCIES, PeakingBand
-from audiolab.services.storage import ProfileStore
+from audiolab.services.storage import ProfileStore, config_path
 from audiolab.services.calibration import QUESTIONS, make_personal_profile, write_test_tone
 from audiolab.services.game_profiles import make_game_profile
-from audiolab.integrations.equalizer_apo import export_config
+from audiolab.integrations.equalizer_apo import apply_profile_to_config, export_config
 
 
 class AudioLabWindow(QMainWindow):
@@ -20,7 +19,8 @@ class AudioLabWindow(QMainWindow):
         self.resize(900, 650)
         self.store = ProfileStore()
         self.profiles = self.store.load()
-        self.tone_dir = tempfile.TemporaryDirectory(prefix="audiolab-tones-")
+        self.tone_dir = config_path().parent / "cache"
+        self.tone_dir.mkdir(parents=True, exist_ok=True)
         self.audio_output = QAudioOutput(self)
         self.player = QMediaPlayer(self)
         self.player.setAudioOutput(self.audio_output)
@@ -49,7 +49,9 @@ class AudioLabWindow(QMainWindow):
         save.clicked.connect(self.save_profile)
         export = QPushButton("Export Equalizer APO config...")
         export.clicked.connect(self.export_apo)
-        actions = QHBoxLayout(); actions.addWidget(save); actions.addWidget(export)
+        apply_apo = QPushButton("Apply to Equalizer APO...")
+        apply_apo.clicked.connect(self.apply_to_apo)
+        actions = QHBoxLayout(); actions.addWidget(save); actions.addWidget(export); actions.addWidget(apply_apo)
         layout.addLayout(actions)
         self.setCentralWidget(root)
 
@@ -166,7 +168,7 @@ class AudioLabWindow(QMainWindow):
         return page
 
     def play_tone(self, frequency, gain_db=0.0):
-        tone_path = Path(self.tone_dir.name) / f"tone-{frequency}-{gain_db:g}.wav"
+        tone_path = self.tone_dir / f"tone-{frequency}-{gain_db:g}.wav"
         write_test_tone(tone_path, frequency, gain_db)
         self.player.stop()
         self.player.setSource(QUrl.fromLocalFile(str(tone_path)))
@@ -200,6 +202,31 @@ class AudioLabWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "Export Equalizer APO config", "audiolab.txt", "Text files (*.txt)")
         if path:
             export_config(self.profile, Path(path))
+
+    def apply_to_apo(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select Equalizer APO's main config.txt", "",
+            "Equalizer APO config (config.txt);;Text files (*.txt)")
+        if not path:
+            return
+        answer = QMessageBox.question(
+            self, "Apply profile to Equalizer APO?",
+            "AudioLab will back up this file and replace only its own marked section. "
+            "Other APO settings will be preserved. The config may apply to every output "
+            "where Equalizer APO is enabled. Continue?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            backup = apply_profile_to_config(self.profile, Path(path))
+        except (OSError, UnicodeError, ValueError) as error:
+            QMessageBox.critical(self, "Could not apply profile", str(error))
+            return
+        QMessageBox.information(
+            self, "Profile applied",
+            f"AudioLab updated the APO config. Backup: {backup}\n\n"
+            "Equalizer APO should reload its main config when saved. If Windows denied access, "
+            "restart AudioLab with administrator access and try again.")
 
 
 def main():

@@ -1,5 +1,8 @@
-from audiolab.integrations.equalizer_apo import render_config
+from audiolab.integrations.equalizer_apo import (
+    END_MARKER, BEGIN_MARKER, apply_profile_to_config, merge_managed_block, render_config,
+)
 from audiolab.models.profile import EqualizerProfile
+import pytest
 
 
 def test_apo_config_contains_preamp_and_filter():
@@ -7,3 +10,38 @@ def test_apo_config_contains_preamp_and_filter():
     text = render_config(profile)
     assert "Preamp: -3.00 dB" in text
     assert "Fc 31 Hz Gain 3.00 dB" in text
+
+
+def test_merge_preserves_unmanaged_config_and_replaces_audio_lab_block():
+    original = "Preamp: 0 dB\nInclude: other.txt\n"
+    first = merge_managed_block(original, EqualizerProfile("one", "device"))
+    changed = merge_managed_block(first, EqualizerProfile("two", "device", preamp_db=-2))
+    assert changed.startswith(original)
+    assert changed.count(BEGIN_MARKER) == changed.count(END_MARKER) == 1
+    assert "AudioLab profile: two" in changed
+    assert "AudioLab profile: one" not in changed
+    assert "Device: all\nStage: post-mix\nChannel: all" in changed
+
+
+def test_incomplete_audio_lab_markers_are_rejected():
+    with pytest.raises(ValueError, match="incomplete AudioLab marker"):
+        merge_managed_block(f"{BEGIN_MARKER}\n", EqualizerProfile("test", "device"))
+
+
+def test_apply_makes_backup_and_updates_only_managed_section(tmp_path):
+    config = tmp_path / "config.txt"
+    original = "# Existing APO config\nInclude: other.txt\n"
+    config.write_text(original, encoding="utf-8")
+    backup = apply_profile_to_config(EqualizerProfile("first", "device"), config)
+    assert backup.read_text(encoding="utf-8") == original
+    apply_profile_to_config(EqualizerProfile("second", "device"), config)
+    assert backup.read_text(encoding="utf-8") == original
+    assert "AudioLab profile: second" in config.read_text(encoding="utf-8")
+    assert "Include: other.txt" in config.read_text(encoding="utf-8")
+
+
+def test_apply_rejects_standalone_export_file(tmp_path):
+    config = tmp_path / "audiolab.txt"
+    config.write_text("Preamp: 0 dB\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="main config.txt"):
+        apply_profile_to_config(EqualizerProfile("test", "device"), config)
