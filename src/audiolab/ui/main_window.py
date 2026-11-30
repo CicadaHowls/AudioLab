@@ -9,7 +9,9 @@ from audiolab.models.profile import EqualizerProfile, HEADPHONES, GRAPHIC_FREQUE
 from audiolab.services.storage import ProfileStore, config_path
 from audiolab.services.calibration import QUESTIONS, make_personal_profile, write_test_tone
 from audiolab.services.game_profiles import make_game_profile
-from audiolab.integrations.equalizer_apo import apply_profile_to_config, export_config
+from audiolab.integrations.equalizer_apo import (
+    apply_profile_to_config, discover_apo_config, export_config, remember_config_path,
+)
 
 
 class AudioLabWindow(QMainWindow):
@@ -49,7 +51,7 @@ class AudioLabWindow(QMainWindow):
         save.clicked.connect(self.save_profile)
         export = QPushButton("Export Equalizer APO config...")
         export.clicked.connect(self.export_apo)
-        apply_apo = QPushButton("Apply to Equalizer APO...")
+        apply_apo = QPushButton("Apply to Equalizer APO")
         apply_apo.clicked.connect(self.apply_to_apo)
         actions = QHBoxLayout(); actions.addWidget(save); actions.addWidget(export); actions.addWidget(apply_apo)
         layout.addLayout(actions)
@@ -204,21 +206,26 @@ class AudioLabWindow(QMainWindow):
             export_config(self.profile, Path(path))
 
     def apply_to_apo(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Select Equalizer APO's main config.txt", "",
-            "Equalizer APO config (config.txt);;Text files (*.txt)")
-        if not path:
-            return
+        config_path = discover_apo_config()
+        if config_path is None:
+            selected, _ = QFileDialog.getOpenFileName(
+                self, "Locate Equalizer APO's main config.txt", "",
+                "Equalizer APO main config (config.txt);;Text files (*.txt)")
+            if not selected:
+                return
+            config_path = Path(selected)
         answer = QMessageBox.question(
             self, "Apply profile to Equalizer APO?",
-            "AudioLab will back up this file and replace only its own marked section. "
+            f"AudioLab found this config:\n{config_path}\n\n"
+            "It will back up the file and replace only its own marked section. "
             "Other APO settings will be preserved. The config may apply to every output "
             "where Equalizer APO is enabled. Continue?",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if answer != QMessageBox.Yes:
             return
         try:
-            backup = apply_profile_to_config(self.profile, Path(path))
+            backup = apply_profile_to_config(self.profile, config_path)
+            remember_config_path(config_path)
         except (OSError, UnicodeError, ValueError) as error:
             QMessageBox.critical(self, "Could not apply profile", str(error))
             return

@@ -1,4 +1,5 @@
 from datetime import datetime
+import json
 import os
 from pathlib import Path
 import shutil
@@ -6,6 +7,68 @@ from audiolab.models.profile import EqualizerProfile, GRAPHIC_FREQUENCIES
 
 BEGIN_MARKER = "# --- AudioLab managed EQ: START ---"
 END_MARKER = "# --- AudioLab managed EQ: END ---"
+
+
+def _settings_path() -> Path:
+    appdata = Path(os.environ.get("APPDATA", Path.home() / ".config"))
+    return appdata / "AudioLab" / "settings.json"
+
+
+def remember_config_path(config_path: Path) -> None:
+    config_path = Path(config_path)
+    settings_path = _settings_path()
+    try:
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        settings = {}
+    if not isinstance(settings, dict):
+        settings = {}
+    settings["equalizer_apo_config"] = str(config_path)
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = settings_path.with_suffix(".tmp")
+    temp_path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+    os.replace(temp_path, settings_path)
+
+
+def _valid_config(path: Path) -> bool:
+    return path.name.casefold() == "config.txt" and path.is_file()
+
+
+def discover_apo_config() -> Path | None:
+    """Find the APO main config from saved preference, registry, or standard installs."""
+    settings_path = _settings_path()
+    try:
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        if isinstance(settings, dict):
+            saved = Path(settings.get("equalizer_apo_config", ""))
+            if _valid_config(saved):
+                return saved
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        pass
+
+    candidates: list[Path] = []
+    if os.name == "nt":
+        try:
+            import winreg
+            registry_keys = (
+                r"SOFTWARE\EqualizerAPO",
+                r"SOFTWARE\WOW6432Node\EqualizerAPO",
+            )
+            for key_name in registry_keys:
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_name) as key:
+                        value, _ = winreg.QueryValueEx(key, "ConfigPath")
+                    location = Path(value)
+                    candidates.append(location if location.name.casefold() == "config.txt"
+                                      else location / "config.txt")
+                except OSError:
+                    continue
+        except ImportError:
+            pass
+        for program_files in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
+            if program_files:
+                candidates.append(Path(program_files) / "EqualizerAPO" / "config" / "config.txt")
+    return next((path for path in candidates if _valid_config(path)), None)
 
 
 def render_config(profile: EqualizerProfile) -> str:

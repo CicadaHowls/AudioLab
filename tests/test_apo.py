@@ -1,5 +1,6 @@
 from audiolab.integrations.equalizer_apo import (
-    END_MARKER, BEGIN_MARKER, apply_profile_to_config, merge_managed_block, render_config,
+    END_MARKER, BEGIN_MARKER, apply_profile_to_config, discover_apo_config,
+    merge_managed_block, remember_config_path, render_config,
 )
 from audiolab.models.profile import EqualizerProfile
 import pytest
@@ -45,3 +46,12 @@ def test_apply_rejects_standalone_export_file(tmp_path):
     config.write_text("Preamp: 0 dB\n", encoding="utf-8")
     with pytest.raises(ValueError, match="main config.txt"):
         apply_profile_to_config(EqualizerProfile("test", "device"), config)
+
+
+def test_discovered_config_path_is_remembered(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    config = tmp_path / "EqualizerAPO" / "config" / "config.txt"
+    config.parent.mkdir(parents=True)
+    config.write_text("Preamp: 0 dB\n", encoding="utf-8")
+    remember_config_path(config)
+    assert discover_apo_config() == config

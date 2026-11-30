@@ -27,6 +27,6 @@ Run the tests with `python -m pytest`.
 
 ## Current milestone
 
-AudioLab provides the UI, EQ model, local profile persistence, profile recommendations, guided personalization wizard, DSP chain, and Equalizer APO export. The Apply action can update an existing APO `config.txt`: it makes a backup and changes only the AudioLab-marked section, preserving the rest of the configuration. This integration still relies on Equalizer APO for live Windows output; AudioLab's own DSP engine is not yet inserted into the system audio path.
+AudioLab provides the UI, EQ model, local profile persistence, profile recommendations, guided personalization wizard, DSP chain, and Equalizer APO export. The Apply action looks for the APO main `config.txt` automatically, remembers a path selected manually, creates a backup, and changes only the AudioLab-marked section. This integration still relies on Equalizer APO for live Windows output; AudioLab's own DSP engine is not yet inserted into the system audio path.
 
 Settings live in `%APPDATA%\AudioLab\profiles.json` on Windows. Profiles are kept separate by headset and can be edited or saved as new profiles.
