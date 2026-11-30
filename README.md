@@ -31,4 +31,4 @@ AudioLab provides the UI, EQ model, local profile persistence, profile recommend
 
 Settings live in `%APPDATA%\AudioLab\profiles.json` on Windows. Profiles are kept separate by headset and can be edited or saved as new profiles.
 
-To use automatic game switching, enter the game's executable name when creating a game profile, save the profile, and enable **Auto-switch game EQ**. Switching is opt-in because it can change the EQ on all outputs where Equalizer APO is enabled.
+Game profiles layer their genre adjustment on the selected listening profile, preserving its preamp and parametric bands. To use automatic game switching, enter the game's executable name when creating a game profile, save the profile, and enable **Auto-switch game EQ**. Switching is opt-in because it can change the EQ on all outputs where Equalizer APO is enabled.

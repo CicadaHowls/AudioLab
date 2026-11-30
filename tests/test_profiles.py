@@ -1,5 +1,5 @@
 import pytest
-from audiolab.models.profile import EqualizerProfile
+from audiolab.models.profile import EqualizerProfile, PeakingBand
 from audiolab.services.calibration import make_personal_profile
 from audiolab.services.game_profiles import make_game_profile
 
@@ -29,3 +29,15 @@ def test_open_world_rpg_profile_is_available():
     assert result.source == "game_template"
     assert result.game_executable == "game.exe"
     assert EqualizerProfile.from_dict(result.to_dict()) == result
+
+
+def test_game_profile_layers_genre_tilt_on_personal_profile():
+    base = EqualizerProfile("Personal", "headset", [1.0] * 10,
+                            parametric_bands=[PeakingBand(900, 2.0)],
+                            preamp_db=-2.0)
+    result = make_game_profile("headset", "RPG", "open_world_rpg", base_profile=base)
+    assert result.graphic_gains[0] == 2.5
+    assert result.preamp_db == -2.0
+    assert result.parametric_bands == base.parametric_bands
+    assert result.parametric_bands[0] is not base.parametric_bands[0]
+    assert "Layered onto Personal" in result.notes

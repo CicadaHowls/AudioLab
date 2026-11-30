@@ -279,6 +279,7 @@ class AudioLabWindow(QMainWindow):
             row.addWidget(choice); layout.addLayout(row); self.ratings.append(choice)
         make = QPushButton("Create personal profile"); make.clicked.connect(self.create_personal); layout.addWidget(make)
         layout.addSpacing(20); layout.addWidget(QLabel("Game profile starter"))
+        layout.addWidget(QLabel("Uses your selected listening profile as its starting point."))
         self.game_name = QLineEdit(); self.game_name.setPlaceholderText("Game name")
         self.game_goal = QComboBox()
         self.game_goal.addItem("Open-world RPG / story immersion", "open_world_rpg")
@@ -319,9 +320,13 @@ class AudioLabWindow(QMainWindow):
 
     def create_game_profile(self):
         name = self.game_name.text().strip() or "My game"
+        device_id = self.device.currentData()
+        base_profile = self.profile if self.profile.source != "game_template" else next(
+            (p for p in self.profiles
+             if p.device_id == device_id and p.source != "game_template"), None)
         self.profile = make_game_profile(
-            self.device.currentData(), name, self.game_goal.currentData(),
-            self.game_executable.text().strip())
+            device_id, name, self.game_goal.currentData(),
+            self.game_executable.text().strip(), base_profile)
         self._reload_band_rows()
         for slider, gain in zip(self.sliders, self.profile.graphic_gains): slider.setValue(round(gain))
         self.stack.setCurrentIndex(0)
