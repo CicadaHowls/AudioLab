@@ -14,6 +14,7 @@ from audiolab.services.game_detection import find_running_game_profile, running_
 from audiolab.integrations.equalizer_apo import (
     apply_profile_to_config, discover_apo_config, export_config, remember_config_path,
 )
+from audiolab.ui.response_graph import ResponseGraph
 
 
 class AudioLabWindow(QMainWindow):
@@ -226,6 +227,8 @@ class AudioLabWindow(QMainWindow):
     def _advanced_page(self):
         page = QWidget(); layout = QVBoxLayout(page)
         layout.addWidget(QLabel("Parametric EQ bands"))
+        self.response_graph = ResponseGraph(self.profile)
+        layout.addWidget(self.response_graph)
         self.band_form = QFormLayout(); layout.addLayout(self.band_form)
         self.band_controls = []
         self._reload_band_rows()
@@ -234,6 +237,7 @@ class AudioLabWindow(QMainWindow):
         return page
 
     def _reload_band_rows(self):
+        self.response_graph.set_profile(self.profile)
         while self.band_form.rowCount():
             self.band_form.removeRow(0)
         self.band_controls = []
@@ -261,6 +265,7 @@ class AudioLabWindow(QMainWindow):
 
     def _band_changed(self, index, attr, value):
         setattr(self.profile.parametric_bands[index], attr, value)
+        self.response_graph.update()
 
     def _tools_page(self):
         page = QWidget(); layout = QVBoxLayout(page)
@@ -303,6 +308,8 @@ class AudioLabWindow(QMainWindow):
 
     def _set_gain(self, index, value):
         self.profile.graphic_gains[index] = float(value)
+        if hasattr(self, "response_graph"):
+            self.response_graph.update()
 
     def save_profile(self):
         found = next((i for i, p in enumerate(self.profiles) if p.device_id == self.profile.device_id and p.name == self.profile.name), None)
