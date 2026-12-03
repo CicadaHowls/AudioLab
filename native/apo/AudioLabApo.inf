@@ -1,0 +1,34 @@
+; AudioLabApo.inf - Phase 0 scaffold only. NOT production-ready.
+; Requires correct CLSIDs, driver package model, signatures, and endpoint registration.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = AudioProcessingObject
+ClassGuid   = {5989fce8-9cd0-467d-8a6a-5419e31529d4}
+Provider    = %ProviderName%
+DriverVer   = 12/02/2026,0.1.0.0
+CatalogFile = AudioLabApo.cat
+
+[Manufacturer]
+%MfgName% = AudioLabApo,NTamd64
+
+[AudioLabApo.NTamd64]
+; TODO: Replace hardware/model IDs with the actual target endpoint registration model.
+%AudioLabApo.DeviceDesc% = AudioLabApo_Install, AUDIO\ProcessingObject
+
+[AudioLabApo_Install]
+AddReg = AudioLabApo.AddReg
+
+[AudioLabApo.AddReg]
+; TODO: Replace placeholder CLSIDs and registration values.
+HKR,"FX\0",%PKEY_FX_Association%,,%KSNODETYPE_ANY%
+HKR,"FX\0",%PKEY_FX_EndpointEffectClsid%,,%AUDIO_LAB_APO_CLSID%
+
+[Strings]
+ProviderName           = "AudioLab"
+MfgName                = "AudioLab"
+AudioLabApo.DeviceDesc = "AudioLab Native EQ APO (Scaffold)"
+PKEY_FX_Association    = "{D04E05A6-594B-4fb6-A80D-01AF5EED7D1D},0"
+PKEY_FX_EndpointEffectClsid = "{D04E05A6-594B-4fb6-A80D-01AF5EED7D1D},7"
+KSNODETYPE_ANY         = "{00000000-0000-0000-0000-000000000000}"
+AUDIO_LAB_APO_CLSID    = "{B8F7A8E1-8C8D-4D42-9B9A-2A6A2F5A1111}"

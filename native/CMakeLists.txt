@@ -39,5 +39,18 @@ if(WIN32 AND AUDIOLAB_BUILD_WASAPI_DIAG)
 endif()
 
 if(AUDIOLAB_BUILD_WINDOWS_APO)
-  message(STATUS "AUDIOLAB_BUILD_WINDOWS_APO=ON: APO skeleton target is scaffolded but requires WDK/APO bases.")
+  if(NOT WIN32)
+    message(FATAL_ERROR "AUDIOLAB_BUILD_WINDOWS_APO requires Windows")
+  endif()
+  add_library(audiolab_apo SHARED
+    apo/src/AudioLabApo.cpp
+    apo/src/dllmain.cpp
+  )
+  target_include_directories(audiolab_apo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/apo/src)
+  target_link_libraries(audiolab_apo PRIVATE audiolab_native_core ole32 ksuser)
+  target_compile_definitions(audiolab_apo PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(audiolab_apo PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc>)
+  # WDK APO base libs/headers vary by kit; these are common link candidates.
+  target_link_libraries(audiolab_apo PRIVATE AudioBaseProcessingObjectV140 audiomediatypecrt mmdevapi)
+  message(STATUS "AUDIOLAB_BUILD_WINDOWS_APO=ON: building APO scaffold (may require WDK libs present).")
 endif()
