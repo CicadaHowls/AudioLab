@@ -25,6 +25,16 @@ python -m audiolab
 
 Run the tests with `python -m pytest`.
 
+## Native system-wide plan
+
+Phase 0 planning docs live in `docs/`:
+
+- `docs/phase0-native-spike.md` - spike scope, candidates, test matrix, go/no-go gate.
+- `docs/native-audio-decision.md` - decision record to fill during the spike.
+- `docs/phase0-test-report.md` - headset/manual test evidence template.
+
+The shipped v1 target is a self-contained Windows system-wide EQ with no Equalizer APO dependency. The current APO integration is a temporary bridge during migration.
+
 ## Current milestone
 
 AudioLab provides the UI, EQ model, local profile persistence, profile recommendations, guided personalization wizard, DSP chain, and Equalizer APO export/application. Advanced EQ shows the combined frequency-response curve for the selected profile. The Apply action looks for the APO main `config.txt` automatically, remembers a path selected manually, creates a backup, changes only the AudioLab-marked section, and scopes the EQ to the selected headset's APO device-name pattern. Optional game switching matches saved profile executable names against running Windows processes and updates the APO config when a match starts; it restores the previous profile after the game closes. This matches process names only and does not analyze live game audio. AudioLab's own DSP engine is not yet inserted into the system audio path.
