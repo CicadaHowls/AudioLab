@@ -27,9 +27,17 @@ else()
   target_compile_options(audiolab_native_smoke PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-# Windows APO/endpoint host is intentionally not built by default in this spike.
-# A future option can add the Windows-specific target once the WDK/signing path is selected.
-option(AUDIOLAB_BUILD_WINDOWS_HOST "Build Windows audio host prototype" OFF)
-if(AUDIOLAB_BUILD_WINDOWS_HOST)
-  message(STATUS "AUDIOLAB_BUILD_WINDOWS_HOST=ON, but host target is not implemented yet.")
+# Windows host experiments. WASAPI diagnostic validates engine in a Windows audio
+# render path (not system-wide EQ). APO host requires WDK/APO sample libs.
+option(AUDIOLAB_BUILD_WASAPI_DIAG "Build WASAPI diagnostic render host" ON)
+option(AUDIOLAB_BUILD_WINDOWS_APO "Build custom Windows APO skeleton (WDK required)" OFF)
+
+if(WIN32 AND AUDIOLAB_BUILD_WASAPI_DIAG)
+  add_executable(audiolab_wasapi_diag src/wasapi_diag_main.cpp)
+  target_link_libraries(audiolab_wasapi_diag PRIVATE audiolab_native_core ole32 avrt)
+  target_compile_options(audiolab_wasapi_diag PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc>)
+endif()
+
+if(AUDIOLAB_BUILD_WINDOWS_APO)
+  message(STATUS "AUDIOLAB_BUILD_WINDOWS_APO=ON: APO skeleton target is scaffolded but requires WDK/APO bases.")
 endif()
