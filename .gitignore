@@ -9,4 +9,5 @@ build/
 *.wav
 outputs/
 work/
+build/
 
