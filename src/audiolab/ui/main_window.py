@@ -14,6 +14,9 @@ from audiolab.services.game_detection import find_running_game_profile, running_
 from audiolab.integrations.equalizer_apo import (
     apply_profile_to_config, discover_apo_config, export_config, remember_config_path,
 )
+from audiolab.services.native_bridge import (
+    export_profile_for_native, native_bridge_enabled, native_config_path, set_native_bridge_enabled,
+)
 from audiolab.ui.response_graph import ResponseGraph
 
 
@@ -57,8 +60,13 @@ class AudioLabWindow(QMainWindow):
         self.auto_game_switch.setToolTip("Match saved profiles to running game executable names and apply them through Equalizer APO.")
         self.auto_game_switch.setChecked(bool(self.settings.get("auto_switch_game_profiles", False)))
         self.auto_game_switch.toggled.connect(self._auto_game_switch_changed)
+        self.native_bridge = QCheckBox("Export native engine config (dev)")
+        self.native_bridge.setToolTip("Write the validated native-engine.json contract for the in-development native Windows engine.")
+        self.native_bridge.setChecked(native_bridge_enabled(self.settings))
+        self.native_bridge.toggled.connect(self._native_bridge_changed)
         self.game_status = QLabel("Automatic game switching is off.")
         game_row.addWidget(self.auto_game_switch)
+        game_row.addWidget(self.native_bridge)
         game_row.addWidget(self.game_status, 1)
         layout.addLayout(game_row)
         layout.addWidget(self.stack, 1)
@@ -68,7 +76,9 @@ class AudioLabWindow(QMainWindow):
         export.clicked.connect(self.export_apo)
         apply_apo = QPushButton("Apply to Equalizer APO")
         apply_apo.clicked.connect(self.apply_to_apo)
-        actions = QHBoxLayout(); actions.addWidget(save); actions.addWidget(export); actions.addWidget(apply_apo)
+        export_native = QPushButton("Export native config")
+        export_native.clicked.connect(self.export_native_config)
+        actions = QHBoxLayout(); actions.addWidget(save); actions.addWidget(export); actions.addWidget(apply_apo); actions.addWidget(export_native)
         layout.addLayout(actions)
         self.setCentralWidget(root)
         self.game_timer = QTimer(self)
@@ -115,6 +125,14 @@ class AudioLabWindow(QMainWindow):
         for slider, gain in zip(self.sliders, self.profile.graphic_gains):
             slider.setValue(round(gain))
         self._reload_band_rows()
+
+    def _native_bridge_changed(self, enabled):
+        self.settings = set_native_bridge_enabled(enabled)
+        if enabled:
+            path = export_profile_for_native(self.profile)
+            self.game_status.setText(f"Native bridge config written: {path}")
+        else:
+            self.game_status.setText("Native bridge export disabled.")
 
     def _auto_game_switch_changed(self, enabled):
         if enabled and not any(
@@ -209,6 +227,7 @@ class AudioLabWindow(QMainWindow):
         try:
             apply_profile_to_config(profile, config)
             remember_config_path(config)
+            self._sync_native_bridge()
             self.game_status.setText(f"Active game profile: {profile.name}")
         except (OSError, UnicodeError, ValueError) as error:
             self.game_status.setText(f"Could not apply {profile.name}: {error}")
@@ -311,12 +330,17 @@ class AudioLabWindow(QMainWindow):
         if hasattr(self, "response_graph"):
             self.response_graph.update()
 
+    def _sync_native_bridge(self):
+        if native_bridge_enabled(self.settings):
+            export_profile_for_native(self.profile)
+
     def save_profile(self):
         found = next((i for i, p in enumerate(self.profiles) if p.device_id == self.profile.device_id and p.name == self.profile.name), None)
         if found is None: self.profiles.append(self.profile)
         else: self.profiles[found] = self.profile
         self.store.save(self.profiles)
         self._refresh_profile_choices(self.profile.name)
+        self._sync_native_bridge()
         QMessageBox.information(self, "Saved", "Profile saved on this PC.")
 
     def create_personal(self):
@@ -342,6 +366,12 @@ class AudioLabWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "Export Equalizer APO config", "audiolab.txt", "Text files (*.txt)")
         if path:
             export_config(self.profile, Path(path))
+
+    def export_native_config(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export native engine config", "native-engine.json", "JSON files (*.json)")
+        if path:
+            export_profile_for_native(self.profile, Path(path))
+            QMessageBox.information(self, "Native config exported", f"Wrote {path}")
 
     def apply_to_apo(self):
         config_path = discover_apo_config()
