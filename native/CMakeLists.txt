@@ -45,6 +45,7 @@ if(AUDIOLAB_BUILD_WINDOWS_APO)
   add_library(audiolab_apo SHARED
     apo/src/AudioLabApo.cpp
     apo/src/dllmain.cpp
+    apo/AudioLabApo.def
   )
   target_include_directories(audiolab_apo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/apo/src)
   target_link_libraries(audiolab_apo PRIVATE audiolab_native_core ole32 ksuser)
@@ -52,5 +53,6 @@ if(AUDIOLAB_BUILD_WINDOWS_APO)
   target_compile_options(audiolab_apo PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc>)
   # WDK APO base libs/headers vary by kit; these are common link candidates.
   target_link_libraries(audiolab_apo PRIVATE AudioBaseProcessingObjectV140 audiomediatypecrt mmdevapi)
+  set_target_properties(audiolab_apo PROPERTIES OUTPUT_NAME "AudioLabApo")
   message(STATUS "AUDIOLAB_BUILD_WINDOWS_APO=ON: building APO scaffold (may require WDK libs present).")
 endif()
