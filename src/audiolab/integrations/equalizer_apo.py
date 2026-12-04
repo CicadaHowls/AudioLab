@@ -149,6 +149,7 @@ def get_apo_status() -> dict:
         "last_apply_status": settings.get("apo_last_apply_status"),
         "install_dir": install_dir,
         "editor_path": editor,
+        "apo_installed": bool(install_dir or config),
     }
     if config and config.is_file():
         try:
@@ -159,6 +160,36 @@ def get_apo_status() -> dict:
             status["block_present"] = False
             status["include_present"] = False
     return status
+
+
+def diagnose_profile(profile: EqualizerProfile) -> dict:
+    status = get_apo_status()
+    pattern = resolve_device_pattern(profile)
+    devices = list_windows_playback_devices()
+    matches = []
+    pat = pattern.casefold()
+    for d in devices:
+        hay = " ".join([d.get("name", ""), d.get("interface", ""), d.get("label", ""), d.get("pattern", "")]).casefold()
+        if pat and pat != "all" and (pat in hay or hay in pat):
+            matches.append(d)
+    checks = []
+    checks.append(("Equalizer APO installed/found", bool(status["apo_installed"]), "Install Equalizer APO and run Configurator for your device." if not status["apo_installed"] else ""))
+    checks.append(("APO config found", bool(status["config_exists"]), "Click Apply/Locate config.txt." if not status["config_exists"] else str(status["config_path"])))
+    checks.append(("AudioLab include present in config", bool(status["include_present"]), "Click Apply to Equalizer APO to insert the managed include block." if not status["include_present"] else ""))
+    checks.append(("Managed EQ file present", bool(status["managed_file_present"]), "Click Apply to Equalizer APO to write the managed file." if not status["managed_file_present"] else str(status["managed_file_path"])))
+    if pat == "all":
+        checks.append(("Device target specific", False, "Target is 'all'. Select a specific output device to avoid unexpected changes."))
+    else:
+        checks.append(("Target matches a current playback device", bool(matches), f"No current playback device matched '{pattern}'. Pick the device from the dropdown or adjust the pattern." if not matches else ", ".join(m.get("label", m.get("name", "")) for m in matches[:3])))
+    checks.append(("Last apply status", status.get("last_apply_status") in {"applied", "unchanged"}, f"Last status: {status.get('last_apply_status') or 'never applied'}. Click Apply to Equalizer APO."))
+    ok = all(bool(c[1]) for c in checks)
+    return {
+        "ok": ok,
+        "pattern": pattern,
+        "status": status,
+        "matches": matches,
+        "checks": checks,
+    }
 
 
 def _valid_config(path: Path) -> bool:

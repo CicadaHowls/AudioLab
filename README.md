@@ -31,6 +31,14 @@ To create a desktop shortcut you can pin to the taskbar:
 .\scripts\create_taskbar_shortcut.ps1
 ```
 
+To build a standalone Windows folder app (requires dev deps + PyInstaller installed by script):
+
+```powershell
+.\packaging\build_windows.ps1
+```
+
+Output: `dist\AudioLab\AudioLab.exe`.
+
 The shortcut launches the local `.venv` with `-m audiolab` and uses `assets\audiolab.ico`.
 
 ## Native system-wide plan

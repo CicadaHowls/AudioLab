@@ -5,7 +5,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
-    QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QPushButton, QSlider,
+    QFrame, QGroupBox, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea, QSlider,
     QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget, QLineEdit, QFileDialog)
 from audiolab.models.profile import EqualizerProfile, HEADPHONES, GRAPHIC_FREQUENCIES, PeakingBand
 from audiolab.services.storage import ProfileStore, config_path, load_app_settings, save_app_settings
@@ -15,7 +15,7 @@ from audiolab.services.calibration import QUESTIONS, make_personal_profile, writ
 from audiolab.services.game_profiles import make_game_profile
 from audiolab.services.game_detection import find_running_game_profile, running_process_names
 from audiolab.integrations.equalizer_apo import (
-    apply_profile_to_config, discover_apo_config, discover_apo_editor, export_config, get_apo_status,
+    apply_profile_to_config, diagnose_profile, discover_apo_config, discover_apo_editor, export_config, get_apo_status,
     list_windows_playback_devices, remember_config_path, resolve_device_pattern,
 )
 from audiolab.services.native_bridge import (
@@ -53,57 +53,57 @@ class AudioLabWindow(QMainWindow):
         self.stack.addWidget(self._tools_page())
         root = QWidget()
         layout = QVBoxLayout(root)
-        header = QHBoxLayout()
-        header.addWidget(QLabel("Headset")); header.addWidget(self.device, 1)
-        header.addWidget(QLabel("Profile")); header.addWidget(self.profile_choice, 1)
+        layout.setSpacing(10)
+
+        top = QHBoxLayout()
+        identity = QVBoxLayout()
+        title = QLabel("AudioLab")
+        title.setStyleSheet("font-size: 22px; font-weight: 700;")
+        subtitle = QLabel("System-wide EQ via Equalizer APO bridge (personal mode)")
+        subtitle.setStyleSheet("color: #555;")
+        identity.addWidget(title)
+        identity.addWidget(subtitle)
+        top.addLayout(identity, 1)
         for text, index in (("Simple EQ", 0), ("Advanced EQ", 1), ("Personalize", 2)):
-            button = QPushButton(text); button.clicked.connect(lambda checked=False, i=index: self.stack.setCurrentIndex(i)); header.addWidget(button)
-        layout.addLayout(header)
-        game_row = QHBoxLayout()
-        self.auto_game_switch = QCheckBox("Auto-switch game EQ")
-        self.auto_game_switch.setToolTip("Match saved profiles to running game executable names and apply them through Equalizer APO.")
-        self.auto_game_switch.setChecked(bool(self.settings.get("auto_switch_game_profiles", False)))
-        self.auto_game_switch.toggled.connect(self._auto_game_switch_changed)
-        self.native_bridge = QCheckBox("Export native engine config (dev)")
-        self.native_bridge.setToolTip("Write the validated native-engine.json contract for the in-development native Windows engine.")
-        self.native_bridge.setChecked(native_bridge_enabled(self.settings))
-        self.native_bridge.toggled.connect(self._native_bridge_changed)
-        self.auto_apply_apo = QCheckBox("Auto-apply to APO")
-        self.auto_apply_apo.setToolTip("After changes, automatically write AudioLab's managed block to Equalizer APO config (debounced).")
-        self.auto_apply_apo.setChecked(bool(self.settings.get("auto_apply_apo", False)))
-        self.auto_apply_apo.toggled.connect(self._auto_apply_apo_changed)
-        self.start_with_windows = QCheckBox("Start with Windows")
-        self.start_with_windows.setToolTip("Create/remove a Startup shortcut so AudioLab opens when you sign in.")
-        self.start_with_windows.setChecked(is_startup_enabled())
-        self.start_with_windows.toggled.connect(self._start_with_windows_changed)
-        self.game_status = QLabel("Automatic game switching is off.")
-        game_row.addWidget(self.auto_game_switch)
-        game_row.addWidget(self.native_bridge)
-        game_row.addWidget(self.auto_apply_apo)
-        game_row.addWidget(self.start_with_windows)
-        game_row.addWidget(self.game_status, 1)
-        layout.addLayout(game_row)
-        layout.addWidget(self.stack, 1)
-        status_row = QHBoxLayout()
+            button = QPushButton(text)
+            button.clicked.connect(lambda checked=False, i=index: self.stack.setCurrentIndex(i))
+            top.addWidget(button)
+        layout.addLayout(top)
+
+        setup = QGroupBox("Setup")
+        setup_layout = QFormLayout(setup)
+        self.device.setToolTip("Which headset/profile family you are editing.")
+        setup_layout.addRow("Headset", self.device)
+        setup_layout.addRow("Profile", self.profile_choice)
+        layout.addWidget(setup)
+
+        status_box = QGroupBox("Connection / Is it working?")
+        status_layout = QVBoxLayout(status_box)
         self.apo_status = QLabel()
         self.apo_status.setWordWrap(True)
-        self.apo_status.setStyleSheet("padding: 6px 8px; border-radius: 4px;")
-        refresh_status = QPushButton("Refresh APO status")
+        self.apo_status.setStyleSheet("padding: 8px 10px; border-radius: 6px;")
+        status_layout.addWidget(self.apo_status)
+
+        status_actions = QHBoxLayout()
+        apply_apo = QPushButton("Apply to Equalizer APO")
+        apply_apo.clicked.connect(self.apply_to_apo)
+        check = QPushButton("Check audio is affected")
+        check.clicked.connect(self._show_diagnostics)
+        refresh_status = QPushButton("Refresh status")
         refresh_status.clicked.connect(lambda: self._refresh_apo_status())
         open_config = QPushButton("Open APO config")
         open_config.clicked.connect(self._open_apo_config)
         open_editor = QPushButton("Open APO Editor")
         open_editor.clicked.connect(self._open_apo_editor)
-        status_row.addWidget(self.apo_status, 1)
-        status_row.addWidget(refresh_status)
-        status_row.addWidget(open_config)
-        status_row.addWidget(open_editor)
-        layout.addLayout(status_row)
+        for w in (apply_apo, check, refresh_status, open_config, open_editor):
+            status_actions.addWidget(w)
+        status_actions.addStretch(1)
+        status_layout.addLayout(status_actions)
 
         target_row = QHBoxLayout()
-        target_row.addWidget(QLabel("APO target"))
+        target_row.addWidget(QLabel("APO target device pattern"))
         self.apo_target_pattern = QLineEdit()
-        self.apo_target_pattern.setPlaceholderText("Device pattern (blank = headset default)")
+        self.apo_target_pattern.setPlaceholderText("Blank = headset default. Pick your actual output device for best accuracy.")
         self.apo_target_pattern.setText(getattr(self.profile, "apo_device_pattern", ""))
         self.apo_target_pattern.editingFinished.connect(self._apo_target_pattern_changed)
         self.apo_device_pick = QComboBox()
@@ -111,21 +111,55 @@ class AudioLabWindow(QMainWindow):
         self.apo_device_pick.currentIndexChanged.connect(self._apo_device_pick_changed)
         refresh_devices = QPushButton("Refresh devices")
         refresh_devices.clicked.connect(self._refresh_apo_devices)
-        target_row.addWidget(self.apo_target_pattern, 1)
+        target_row.addWidget(self.apo_target_pattern, 2)
         target_row.addWidget(self.apo_device_pick, 2)
         target_row.addWidget(refresh_devices)
-        layout.addLayout(target_row)
+        status_layout.addLayout(target_row)
+        layout.addWidget(status_box)
+
+        options = QGroupBox("Options")
+        options_row = QHBoxLayout(options)
+        self.auto_apply_apo = QCheckBox("Auto-apply changes")
+        self.auto_apply_apo.setToolTip("After changes, automatically write AudioLab's managed include/config for Equalizer APO (debounced).")
+        self.auto_apply_apo.setChecked(bool(self.settings.get("auto_apply_apo", False)))
+        self.auto_apply_apo.toggled.connect(self._auto_apply_apo_changed)
+        self.auto_game_switch = QCheckBox("Auto-switch game EQ")
+        self.auto_game_switch.setToolTip("Match saved profiles to running game executable names and apply them through Equalizer APO.")
+        self.auto_game_switch.setChecked(bool(self.settings.get("auto_switch_game_profiles", False)))
+        self.auto_game_switch.toggled.connect(self._auto_game_switch_changed)
+        self.start_with_windows = QCheckBox("Start with Windows")
+        self.start_with_windows.setToolTip("Create/remove a Startup shortcut so AudioLab opens when you sign in.")
+        self.start_with_windows.setChecked(is_startup_enabled())
+        self.start_with_windows.toggled.connect(self._start_with_windows_changed)
+        self.native_bridge = QCheckBox("Native engine export (dev)")
+        self.native_bridge.setToolTip("Write the validated native-engine.json contract for the in-development native Windows engine.")
+        self.native_bridge.setChecked(native_bridge_enabled(self.settings))
+        self.native_bridge.toggled.connect(self._native_bridge_changed)
+        for w in (self.auto_apply_apo, self.auto_game_switch, self.start_with_windows, self.native_bridge):
+            options_row.addWidget(w)
+        options_row.addStretch(1)
+        layout.addWidget(options)
+
+        self.game_status = QLabel("Automatic game switching is off.")
+        self.game_status.setStyleSheet("color:#555; padding-left:2px;")
+        layout.addWidget(self.game_status)
+
+        layout.addWidget(self.stack, 1)
+
+        actions = QHBoxLayout()
         save = QPushButton("Save profile")
         save.clicked.connect(self.save_profile)
-        export = QPushButton("Export Equalizer APO config...")
+        export = QPushButton("Export APO config...")
         export.clicked.connect(self.export_apo)
-        apply_apo = QPushButton("Apply to Equalizer APO")
-        apply_apo.clicked.connect(self.apply_to_apo)
         export_native = QPushButton("Export native config")
         export_native.clicked.connect(self.export_native_config)
         about = QPushButton("About")
         about.clicked.connect(self._show_about)
-        actions = QHBoxLayout(); actions.addWidget(save); actions.addWidget(export); actions.addWidget(apply_apo); actions.addWidget(export_native); actions.addWidget(about)
+        actions.addWidget(save)
+        actions.addWidget(export)
+        actions.addWidget(export_native)
+        actions.addStretch(1)
+        actions.addWidget(about)
         layout.addLayout(actions)
         self.setCentralWidget(root)
         self.apo_apply_timer = QTimer(self)
@@ -288,6 +322,28 @@ class AudioLabWindow(QMainWindow):
             f"Managed include: {managed}\n\n"
             "Equalizer APO bridge is active for personal-use mode. Custom native APO/engine is the long-term path."
         )
+
+    def _show_diagnostics(self):
+        diag = diagnose_profile(self.profile)
+        lines = [f"Target pattern: {diag['pattern']}", ""]
+        for label, ok, detail in diag["checks"]:
+            mark = "OK" if ok else "CHECK"
+            lines.append(f"[{mark}] {label}")
+            if detail:
+                lines.append(f"      {detail}")
+        lines.append("")
+        lines.append("How to verify audio is affected:")
+        lines.append("1. Click Apply to Equalizer APO (or enable Auto-apply).")
+        lines.append("2. In Equalizer APO Configurator, confirm your output device is checked/enabled.")
+        lines.append("3. Make an obvious temporary change (e.g. set 1 kHz to +6 dB), apply, and listen.")
+        lines.append("4. If no change, confirm the APO target matches the device name in Configurator and that AudioLab include is present in config.txt.")
+        msg = QMessageBox(self)
+        msg.setWindowTitle("AudioLab diagnostics")
+        msg.setIcon(QMessageBox.Information if diag["ok"] else QMessageBox.Warning)
+        msg.setText("AudioLab connection checks")
+        msg.setDetailedText("\n".join(lines))
+        msg.setInformativeText("All checks passed." if diag["ok"] else "Some checks need attention. Open Details for steps.")
+        msg.exec()
 
     def _open_apo_config(self):
         status = get_apo_status()
