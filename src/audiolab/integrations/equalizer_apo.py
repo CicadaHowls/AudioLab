@@ -100,10 +100,24 @@ def list_windows_playback_devices() -> list[dict]:
                 name = friendly or desc or iface
                 if not name:
                     continue
+                generic = {
+                    "headphones", "speakers", "digital audio (hdmi)", "digital audio",
+                    "digital output", "digitaloutput", "line", "microphone",
+                    "internal aux jack", "nvidia output",
+                }
+                pattern = ""
+                for candidate in (friendly, iface, desc):
+                    c = candidate.strip()
+                    if c and c.casefold() not in generic:
+                        pattern = c
+                        break
+                if not pattern:
+                    pattern = (iface or friendly or desc).strip()
                 label = name
-                if iface and iface != name:
-                    label = f"{name} [{iface}]"
-                devices.append({"id": guid, "name": name, "interface": iface, "label": label})
+                details = [p for p in (desc, iface) if p and p.casefold() != name.casefold()]
+                if details:
+                    label = f"{name} [{ ' / '.join(dict.fromkeys(details)) }]"
+                devices.append({"id": guid, "name": name, "interface": iface, "label": label, "pattern": pattern})
     except Exception:
         return []
     devices.sort(key=lambda d: d["label"].casefold())

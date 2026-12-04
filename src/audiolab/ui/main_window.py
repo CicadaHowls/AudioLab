@@ -301,11 +301,12 @@ class AudioLabWindow(QMainWindow):
         self.apo_device_pick.addItem("Use headset default / custom pattern", "")
         current = getattr(self.profile, "apo_device_pattern", "").strip()
         for device in list_windows_playback_devices():
-            self.apo_device_pick.addItem(device["label"], device["name"])
+            self.apo_device_pick.addItem(device["label"], device.get("pattern") or device["name"])
         index = 0
         if current:
             for i in range(self.apo_device_pick.count()):
-                if self.apo_device_pick.itemData(i) == current:
+                data = str(self.apo_device_pick.itemData(i) or "")
+                if data.casefold() == current.casefold() or current.casefold() in self.apo_device_pick.itemText(i).casefold():
                     index = i
                     break
         self.apo_device_pick.setCurrentIndex(index)
