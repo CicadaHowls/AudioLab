@@ -379,25 +379,46 @@ class AudioLabWindow(QMainWindow):
             QMessageBox.warning(self, "Equalizer APO not found", "Could not find Equalizer APO config.txt. Install/locate Equalizer APO first.")
             return
         self._ab_test_restore_profile = deepcopy(self.profile)
-        test_profile = deepcopy(self.profile)
-        test_profile.name = f"{self.profile.name} [A/B TEST]"
-        # Very obvious curve: cut lows/highs, boost mids hard.
-        test_profile.graphic_gains = [-12, -10, -6, 0, 4, 8, 8, 4, -4, -8]
-        test_profile.preamp_db = min(test_profile.preamp_db, -3.0)
-        try:
-            backup = apply_profile_to_config(test_profile, config)
-            remember_config_path(config)
-        except Exception as error:
-            self._ab_test_restore_profile = None
-            QMessageBox.warning(self, "A/B test failed", f"Could not apply test profile: {error}")
-            return
+        self._ab_test_state = "normal"
         self._ab_test_active = True
         self.ab_test_btn.setText("Stop A/B test (restore)")
-        self.ab_test_label.setText("A/B TEST ACTIVE: obvious EQ applied. Playing test tone. Click Stop A/B test to restore.")
+        self.ab_test_label.setText("A/B TEST ACTIVE: alternating NORMAL and OBVIOUS EQ every 2s. Listen for a clear change.")
         self._refresh_apo_status("A/B test active")
-        # Play a mid tone where boost is obvious.
+        self._ab_test_tick()
+
+    def _ab_test_profile(self, obvious: bool) -> EqualizerProfile:
+        base = deepcopy(self._ab_test_restore_profile or self.profile)
+        if not obvious:
+            base.name = f"{base.name} [A/B NORMAL]"
+            return base
+        test_profile = deepcopy(base)
+        test_profile.name = f"{base.name} [A/B OBVIOUS]"
+        test_profile.graphic_gains = [-12, -10, -6, 0, 4, 8, 8, 4, -4, -8]
+        test_profile.preamp_db = min(test_profile.preamp_db, -3.0)
+        return test_profile
+
+    def _ab_test_tick(self):
+        if not self._ab_test_active:
+            return
+        config = discover_apo_config()
+        if config is None:
+            self.ab_test_label.setText("A/B test stopped: Equalizer APO config not found.")
+            self._stop_ab_test()
+            return
+        obvious = self._ab_test_state != "obvious"
+        self._ab_test_state = "obvious" if obvious else "normal"
+        try:
+            apply_profile_to_config(self._ab_test_profile(obvious), config)
+            remember_config_path(config)
+        except Exception as error:
+            self.ab_test_label.setText(f"A/B test error: {error}")
+            self._stop_ab_test()
+            return
+        state = "OBVIOUS" if obvious else "NORMAL"
+        self.ab_test_label.setText(f"A/B TEST ACTIVE: {state} EQ applied. Alternating every 2s. Click Stop to restore.")
+        self._refresh_apo_status(f"A/B test: {state.lower()}")
         self.play_tone(1000, 0.0)
-        self._ab_test_timer.start(12000)
+        self._ab_test_timer.start(2000)
 
     def _stop_ab_test(self):
         self._ab_test_timer.stop()
@@ -408,6 +429,7 @@ class AudioLabWindow(QMainWindow):
         restore = self._ab_test_restore_profile
         self._ab_test_active = False
         self._ab_test_restore_profile = None
+        self._ab_test_state = "normal"
         self.ab_test_btn.setText("A/B test sound (obvious)")
         self.ab_test_label.setText("")
         self.player.stop()

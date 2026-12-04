@@ -1,5 +1,6 @@
 from datetime import datetime
 import os
+import time
 from pathlib import Path
 import shutil
 from audiolab.models.profile import EqualizerProfile, GRAPHIC_FREQUENCIES, HEADPHONES
@@ -305,6 +306,34 @@ def merge_managed_block(config_text: str, profile: EqualizerProfile) -> str:
     return f"{config_text[:start]}{block}{config_text[end:]}"
 
 
+def _atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8", newline: str = "", attempts: int = 6, delay: float = 0.08) -> None:
+    path = Path(path)
+    last_error: Exception | None = None
+    for attempt in range(attempts):
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{attempt}.tmp")
+        try:
+            tmp.write_text(content, encoding=encoding, newline=newline)
+            os.replace(tmp, path)
+            return
+        except PermissionError as error:
+            last_error = error
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            if attempt < attempts - 1:
+                time.sleep(delay * (attempt + 1))
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+    if last_error is not None:
+        raise last_error
+
+
 def apply_profile_to_config(profile: EqualizerProfile, config_path: Path) -> Path | None:
     """Back up APO config once, write AudioLab-managed include file, and update only AudioLab markers.
 
@@ -352,24 +381,10 @@ def apply_profile_to_config(profile: EqualizerProfile, config_path: Path) -> Pat
         shutil.copy2(config_path, backup_path)
 
     if include_changed:
-        tmp_include = include_path.with_name(include_path.name + ".tmp")
-        try:
-            tmp_include.write_text(block + "\n", encoding="utf-8", newline="")
-            os.replace(tmp_include, include_path)
-        finally:
-            if tmp_include.exists():
-                tmp_include.unlink()
+        _atomic_write_text(include_path, block + "\n", encoding="utf-8", newline="")
 
     if config_changed:
-        if has_bom:
-            updated = "\ufeff" + updated
-        temp_path = config_path.with_name(config_path.name + ".audiolab.tmp")
-        try:
-            temp_path.write_text(updated, encoding="utf-8", newline="")
-            os.replace(temp_path, config_path)
-        finally:
-            if temp_path.exists():
-                temp_path.unlink()
+        _atomic_write_text(config_path, ("\ufeff" + updated) if has_bom else updated, encoding="utf-8", newline="")
 
     record_apply(config_path, profile, backup_path if backup_path.exists() else None, status="applied")
     return backup_path if backup_path.exists() else config_path
