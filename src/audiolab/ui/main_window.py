@@ -354,8 +354,23 @@ class AudioLabWindow(QMainWindow):
             level = "warn"
             text = "APO: not found (click Apply to Equalizer APO to locate config.txt)"
         text += f" | target: {pattern}"
+        if status.get("managed_file_path"):
+            mf = status["managed_file_path"]
+            text += f" | managed file: {'ok' if status.get('managed_file_present') else 'missing'}"
+        if status.get("include_present"):
+            text += " | include: ok"
+        elif status["config_exists"]:
+            text += " | include: missing"
+        devices = [d.get("pattern", "") for d in list_windows_playback_devices()]
+        if pattern and pattern.lower() != "all" and devices and not any(pattern.casefold() in str(d).casefold() or str(d).casefold() in pattern.casefold() for d in devices):
+            text += " | warning: target not seen in current playback devices"
+            if level == "ready":
+                level = "warn"
         if status["last_profile"] and status["last_applied_at"]:
-            text += f" | last applied: {status['last_profile']} @ {status['last_applied_at']}"
+            extra = f"{status['last_profile']} @ {status['last_applied_at']}"
+            if status.get("last_apply_status"):
+                extra += f" ({status['last_apply_status']})"
+            text += f" | last applied: {extra}"
         if message:
             text = f"{message} | {text}"
             lower = message.lower()
