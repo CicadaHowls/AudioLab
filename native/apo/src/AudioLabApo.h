@@ -51,6 +51,9 @@ class AudioLabApo final : public CBaseAudioProcessingObject, public IAudioSystem
   std::atomic<ULONG> ref_count_{1};
   audiolab::native::NativeEngine engine_;
   bool locked_ = false;
+  bool float32_ = false;
+  UINT32 channels_ = 0;
+  UINT32 sample_rate_ = 48000;
 };
 
 }  // namespace audiolab::apo
