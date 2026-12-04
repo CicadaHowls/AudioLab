@@ -382,20 +382,21 @@ class AudioLabWindow(QMainWindow):
         self._ab_test_state = "normal"
         self._ab_test_active = True
         self.ab_test_btn.setText("Stop A/B test (restore)")
-        self.ab_test_label.setText("A/B TEST ACTIVE: alternating NORMAL and OBVIOUS EQ every 2s. Listen for a clear change.")
+        self.ab_test_label.setText("A/B TEST ACTIVE: alternating QUIET and LOUD 1kHz EQ every 3s. Listen for a clear volume/tone change.")
         self._refresh_apo_status("A/B test active")
         self._ab_test_tick()
 
     def _ab_test_profile(self, obvious: bool) -> EqualizerProfile:
         base = deepcopy(self._ab_test_restore_profile or self.profile)
+        base.parametric_bands = []
+        base.preamp_db = -3.0
         if not obvious:
-            base.name = f"{base.name} [A/B NORMAL]"
+            base.name = f"{base.name} [A/B QUIET]"
+            base.graphic_gains = [0, 0, 0, 0, -2, -12, -2, 0, 0, 0]
             return base
-        test_profile = deepcopy(base)
-        test_profile.name = f"{base.name} [A/B OBVIOUS]"
-        test_profile.graphic_gains = [-12, -10, -6, 0, 4, 8, 8, 4, -4, -8]
-        test_profile.preamp_db = min(test_profile.preamp_db, -3.0)
-        return test_profile
+        base.name = f"{base.name} [A/B LOUD]"
+        base.graphic_gains = [0, 0, 0, 0, 2, 12, 2, 0, 0, 0]
+        return base
 
     def _ab_test_tick(self):
         if not self._ab_test_active:
@@ -414,11 +415,11 @@ class AudioLabWindow(QMainWindow):
             self.ab_test_label.setText(f"A/B test error: {error}")
             self._stop_ab_test()
             return
-        state = "OBVIOUS" if obvious else "NORMAL"
-        self.ab_test_label.setText(f"A/B TEST ACTIVE: {state} EQ applied. Alternating every 2s. Click Stop to restore.")
-        self._refresh_apo_status(f"A/B test: {state.lower()}")
-        self.play_tone(1000, 0.0)
-        self._ab_test_timer.start(2000)
+        state = "LOUD (+12 dB @ 1 kHz)" if obvious else "QUIET (-12 dB @ 1 kHz)"
+        self.ab_test_label.setText(f"A/B TEST ACTIVE: {state}. Alternating every 3s. Click Stop to restore.")
+        self._refresh_apo_status(f"A/B test: {'loud' if obvious else 'quiet'}")
+        self.play_tone(1000, 0.0, seconds=5.0)
+        self._ab_test_timer.start(3000)
 
     def _stop_ab_test(self):
         self._ab_test_timer.stop()
@@ -923,9 +924,9 @@ class AudioLabWindow(QMainWindow):
         layout.addStretch(1)
         return page
 
-    def play_tone(self, frequency, gain_db=0.0):
-        tone_path = self.tone_dir / f"tone-{frequency}-{gain_db:g}.wav"
-        write_test_tone(tone_path, frequency, gain_db)
+    def play_tone(self, frequency, gain_db=0.0, seconds=2.0):
+        tone_path = self.tone_dir / f"tone-{frequency}-{gain_db:g}-{seconds:g}s.wav"
+        write_test_tone(tone_path, frequency, gain_db, seconds=seconds)
         self.player.stop()
         self.player.setSource(QUrl.fromLocalFile(str(tone_path)))
         self.player.play()
