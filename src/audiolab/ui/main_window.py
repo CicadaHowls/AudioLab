@@ -212,6 +212,7 @@ class AudioLabWindow(QMainWindow):
         self.profile = profile
         for slider, gain in zip(self.sliders, self.profile.graphic_gains):
             slider.setValue(round(gain))
+        self._sync_slider_labels()
         self._reload_band_rows()
         if hasattr(self, "apo_target_pattern"):
             self.apo_target_pattern.setText(getattr(self.profile, "apo_device_pattern", ""))
@@ -601,6 +602,7 @@ class AudioLabWindow(QMainWindow):
             self.profile_choice.setCurrentIndex(index)
         for slider, gain in zip(self.sliders, profile.graphic_gains):
             slider.setValue(round(gain))
+        self._sync_slider_labels()
         self._reload_band_rows()
         if hasattr(self, "apo_target_pattern"):
             self.apo_target_pattern.setText(getattr(self.profile, "apo_device_pattern", ""))
@@ -624,14 +626,61 @@ class AudioLabWindow(QMainWindow):
 
     def _simple_page(self):
         page = QWidget(); layout = QVBoxLayout(page)
-        layout.addWidget(QLabel("10-band graphic equalizer - +/-12 dB"))
-        row = QHBoxLayout(); self.sliders = []
+        intro = QLabel("10-band graphic equalizer (+/-12 dB). Adjust sliders, then Save profile. Auto-apply can push changes to Equalizer APO.")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        row = QHBoxLayout(); self.sliders = []; self.slider_value_labels = []
         for i, freq in enumerate(GRAPHIC_FREQUENCIES):
-            col = QVBoxLayout(); label = QLabel(f"{freq} Hz"); label.setAlignment(Qt.AlignCenter)
-            slider = QSlider(Qt.Vertical); slider.setRange(-12, 12); slider.setValue(round(self.profile.graphic_gains[i])); slider.valueChanged.connect(lambda v, n=i: self._set_gain(n, v))
-            col.addWidget(label); col.addWidget(slider, 1); col.addWidget(QLabel("0 dB")); row.addLayout(col); self.sliders.append(slider)
-        layout.addLayout(row); layout.addStretch(1)
+            col = QVBoxLayout()
+            label = QLabel(f"{freq} Hz"); label.setAlignment(Qt.AlignCenter)
+            slider = QSlider(Qt.Vertical); slider.setRange(-12, 12)
+            slider.setValue(round(self.profile.graphic_gains[i]))
+            slider.valueChanged.connect(lambda v, n=i: self._set_gain(n, v))
+            value = QLabel(self._format_db(self.profile.graphic_gains[i])); value.setAlignment(Qt.AlignCenter)
+            col.addWidget(label); col.addWidget(slider, 1); col.addWidget(value)
+            row.addLayout(col); self.sliders.append(slider); self.slider_value_labels.append(value)
+        layout.addLayout(row)
+        quick = QHBoxLayout()
+        for text, delta in (("Bass +1 dB", (1, [0,1,2])), ("Bass -1 dB", (-1, [0,1,2])), ("Treble +1 dB", (1, [7,8,9])), ("Treble -1 dB", (-1, [7,8,9]))):
+            b = QPushButton(text)
+            b.clicked.connect(lambda checked=False, d=delta[0], idxs=delta[1]: self._nudge_bands(idxs, d))
+            quick.addWidget(b)
+        reset = QPushButton("Reset flat")
+        reset.clicked.connect(self._reset_flat)
+        quick.addWidget(reset)
+        quick.addStretch(1)
+        layout.addLayout(quick)
+        layout.addStretch(1)
         return page
+
+    def _format_db(self, value: float) -> str:
+        v = round(float(value), 1)
+        return f"{v:+.1f} dB"
+
+    def _sync_slider_labels(self):
+        if not hasattr(self, "slider_value_labels"):
+            return
+        for i, label in enumerate(self.slider_value_labels):
+            if i < len(self.profile.graphic_gains):
+                label.setText(self._format_db(self.profile.graphic_gains[i]))
+
+    def _nudge_bands(self, indexes, delta: float):
+        for i in indexes:
+            self.profile.graphic_gains[i] = max(-12.0, min(12.0, self.profile.graphic_gains[i] + delta))
+            self.sliders[i].setValue(round(self.profile.graphic_gains[i]))
+        self._sync_slider_labels()
+        if hasattr(self, "response_graph"):
+            self.response_graph.update()
+        self._schedule_auto_apply("Quick EQ adjustment")
+
+    def _reset_flat(self):
+        for i in range(len(self.profile.graphic_gains)):
+            self.profile.graphic_gains[i] = 0.0
+            self.sliders[i].setValue(0)
+        self._sync_slider_labels()
+        if hasattr(self, "response_graph"):
+            self.response_graph.update()
+        self._schedule_auto_apply("Reset to flat")
 
     def _advanced_page(self):
         page = QWidget(); layout = QVBoxLayout(page)
@@ -680,34 +729,55 @@ class AudioLabWindow(QMainWindow):
 
     def _tools_page(self):
         page = QWidget(); layout = QVBoxLayout(page)
-        layout.addWidget(QLabel("Build a personal profile"))
-        layout.addWidget(QLabel("Set a comfortable volume first. Compare the same test tone at -3 dB, flat, and +3 dB, then choose how much change you prefer for that range. Stop if a tone is uncomfortable. This is not a medical hearing test."))
+
+        personal = QGroupBox("Personalize EQ (guided, not a hearing test)")
+        p_layout = QVBoxLayout(personal)
+        help_label = QLabel(
+            "1) Set comfortable volume. 2) Play -3/flat/+3 for each range. 3) Pick what sounds best. 4) Create and Save profile.\n"
+            "Tip: pick the device you want to tune in Windows before starting. Stop if a tone is uncomfortable."
+        )
+        help_label.setWordWrap(True)
+        p_layout.addWidget(help_label)
         self.ratings = []
         for question in QUESTIONS:
-            row = QHBoxLayout(); row.addWidget(QLabel(f"{question.label}: {question.prompt}"), 1)
-            for gain, label in ((-3.0, "Play -3 dB"), (0.0, "Play flat"), (3.0, "Play +3 dB")):
+            row = QHBoxLayout()
+            row.addWidget(QLabel(f"{question.label}: {question.prompt}"), 2)
+            for gain, label in ((-3.0, "-3 dB"), (0.0, "Flat"), (3.0, "+3 dB")):
                 play = QPushButton(label)
+                play.setToolTip(f"Play {question.frequency} Hz at {label}")
                 play.clicked.connect(lambda checked=False, f=question.frequency, g=gain: self.play_tone(f, g))
                 row.addWidget(play)
             choice = QComboBox()
             for value, label in ((-2, "Much less"), (-1, "A little less"), (0, "Balanced"), (1, "A little more"), (2, "Much more")):
                 choice.addItem(label, value)
-            row.addWidget(choice); layout.addLayout(row); self.ratings.append(choice)
-        make = QPushButton("Create personal profile"); make.clicked.connect(self.create_personal); layout.addWidget(make)
-        layout.addSpacing(20); layout.addWidget(QLabel("Game profile starter"))
-        layout.addWidget(QLabel("Uses your selected listening profile as its starting point."))
-        self.game_name = QLineEdit(); self.game_name.setPlaceholderText("Game name")
+            choice.setCurrentIndex(2)
+            row.addWidget(choice, 1)
+            p_layout.addLayout(row)
+            self.ratings.append(choice)
+        make = QPushButton("Create personal profile")
+        make.clicked.connect(self.create_personal)
+        p_layout.addWidget(make)
+        layout.addWidget(personal)
+
+        game_box = QGroupBox("Game profile starter")
+        g_layout = QVBoxLayout(game_box)
+        g_layout.addWidget(QLabel("Creates an editable starting profile based on the selected listening profile. Auto-switch uses process name only (no live audio analysis)."))
+        self.game_name = QLineEdit(); self.game_name.setPlaceholderText("Game name (e.g. Cyberpunk 2077)")
         self.game_goal = QComboBox()
         self.game_goal.addItem("Open-world RPG / story immersion", "open_world_rpg")
         self.game_goal.addItem("Cinematic immersion", "cinematic")
         self.game_goal.addItem("Competitive footsteps / detail", "competitive")
         self.game_goal.addItem("Balanced", "balanced")
-        self.game_executable = QLineEdit(); self.game_executable.setPlaceholderText("Optional process name, e.g. Game.exe")
-        layout.addWidget(self.game_name); layout.addWidget(self.game_goal)
-        layout.addWidget(QLabel("Optional game .exe name for automatic profile switching"))
-        layout.addWidget(self.game_executable)
-        game = QPushButton("Create game profile"); game.clicked.connect(self.create_game_profile); layout.addWidget(game)
-        layout.addWidget(QLabel("Game profiles use editable genre curves and optional process-name matching; they do not analyze live game audio.")); layout.addStretch(1)
+        self.game_executable = QLineEdit(); self.game_executable.setPlaceholderText("Optional .exe for auto-switch, e.g. Cyberpunk2077.exe")
+        g_layout.addWidget(self.game_name)
+        g_layout.addWidget(self.game_goal)
+        g_layout.addWidget(self.game_executable)
+        game = QPushButton("Create game profile")
+        game.clicked.connect(self.create_game_profile)
+        g_layout.addWidget(game)
+        layout.addWidget(game_box)
+
+        layout.addStretch(1)
         return page
 
     def play_tone(self, frequency, gain_db=0.0):
@@ -719,6 +789,8 @@ class AudioLabWindow(QMainWindow):
 
     def _set_gain(self, index, value):
         self.profile.graphic_gains[index] = float(value)
+        if hasattr(self, "slider_value_labels") and index < len(self.slider_value_labels):
+            self.slider_value_labels[index].setText(self._format_db(value))
         if hasattr(self, "response_graph"):
             self.response_graph.update()
         self._schedule_auto_apply("EQ changed")
