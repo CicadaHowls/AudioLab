@@ -13,7 +13,8 @@ from audiolab.services.calibration import QUESTIONS, make_personal_profile, writ
 from audiolab.services.game_profiles import make_game_profile
 from audiolab.services.game_detection import find_running_game_profile, running_process_names
 from audiolab.integrations.equalizer_apo import (
-    apply_profile_to_config, discover_apo_config, discover_apo_editor, export_config, get_apo_status, remember_config_path,
+    apply_profile_to_config, discover_apo_config, discover_apo_editor, export_config, get_apo_status,
+    list_windows_playback_devices, remember_config_path, resolve_device_pattern,
 )
 from audiolab.services.native_bridge import (
     export_profile_for_native, native_bridge_enabled, native_config_path, set_native_bridge_enabled,
@@ -91,6 +92,22 @@ class AudioLabWindow(QMainWindow):
         status_row.addWidget(open_config)
         status_row.addWidget(open_editor)
         layout.addLayout(status_row)
+
+        target_row = QHBoxLayout()
+        target_row.addWidget(QLabel("APO target"))
+        self.apo_target_pattern = QLineEdit()
+        self.apo_target_pattern.setPlaceholderText("Device pattern (blank = headset default)")
+        self.apo_target_pattern.setText(getattr(self.profile, "apo_device_pattern", ""))
+        self.apo_target_pattern.editingFinished.connect(self._apo_target_pattern_changed)
+        self.apo_device_pick = QComboBox()
+        self.apo_device_pick.setMinimumWidth(260)
+        self.apo_device_pick.currentIndexChanged.connect(self._apo_device_pick_changed)
+        refresh_devices = QPushButton("Refresh devices")
+        refresh_devices.clicked.connect(self._refresh_apo_devices)
+        target_row.addWidget(self.apo_target_pattern, 1)
+        target_row.addWidget(self.apo_device_pick, 2)
+        target_row.addWidget(refresh_devices)
+        layout.addLayout(target_row)
         save = QPushButton("Save profile")
         save.clicked.connect(self.save_profile)
         export = QPushButton("Export Equalizer APO config...")
@@ -110,6 +127,7 @@ class AudioLabWindow(QMainWindow):
         self.game_timer.setInterval(3000)
         self.game_timer.timeout.connect(self._poll_game_profiles)
         self._setup_tray()
+        self._refresh_apo_devices()
         if self.auto_game_switch.isChecked():
             self.game_timer.start()
             self.game_status.setText("Watching for saved game profiles...")
@@ -152,6 +170,9 @@ class AudioLabWindow(QMainWindow):
         for slider, gain in zip(self.sliders, self.profile.graphic_gains):
             slider.setValue(round(gain))
         self._reload_band_rows()
+        if hasattr(self, "apo_target_pattern"):
+            self.apo_target_pattern.setText(getattr(self.profile, "apo_device_pattern", ""))
+            self._refresh_apo_devices()
         self._schedule_auto_apply(f"Profile selected: {profile.name}")
 
     def _make_status_icon(self, color: str) -> QIcon:
@@ -272,10 +293,45 @@ class AudioLabWindow(QMainWindow):
             return
         self._refresh_apo_status("APO Editor/Configurator not found")
 
+    def _refresh_apo_devices(self):
+        if not hasattr(self, "apo_device_pick"):
+            return
+        self.apo_device_pick.blockSignals(True)
+        self.apo_device_pick.clear()
+        self.apo_device_pick.addItem("Use headset default / custom pattern", "")
+        current = getattr(self.profile, "apo_device_pattern", "").strip()
+        for device in list_windows_playback_devices():
+            self.apo_device_pick.addItem(device["label"], device["name"])
+        index = 0
+        if current:
+            for i in range(self.apo_device_pick.count()):
+                if self.apo_device_pick.itemData(i) == current:
+                    index = i
+                    break
+        self.apo_device_pick.setCurrentIndex(index)
+        self.apo_device_pick.blockSignals(False)
+
+    def _apo_device_pick_changed(self, index):
+        pattern = self.apo_device_pick.itemData(index)
+        if pattern:
+            self.apo_target_pattern.setText(pattern)
+            self._apply_apo_target_pattern(pattern, "APO target set from device")
+
+    def _apo_target_pattern_changed(self):
+        pattern = self.apo_target_pattern.text().strip()
+        self._apply_apo_target_pattern(pattern, "APO target updated")
+
+    def _apply_apo_target_pattern(self, pattern: str, reason: str):
+        self.profile.apo_device_pattern = pattern
+        self._refresh_apo_devices()
+        self._refresh_apo_status(reason)
+        self._schedule_auto_apply(reason)
+
     def _refresh_apo_status(self, message: str | None = None):
         status = get_apo_status()
         config = status["config_path"]
         level = "warn"
+        pattern = resolve_device_pattern(self.profile)
         if config and status["config_exists"]:
             if status["block_present"]:
                 level = "ready"
@@ -290,6 +346,7 @@ class AudioLabWindow(QMainWindow):
         else:
             level = "warn"
             text = "APO: not found (click Apply to Equalizer APO to locate config.txt)"
+        text += f" | target: {pattern}"
         if status["last_profile"] and status["last_applied_at"]:
             text += f" | last applied: {status['last_profile']} @ {status['last_applied_at']}"
         if message:
@@ -299,7 +356,7 @@ class AudioLabWindow(QMainWindow):
                 level = "error"
             elif "waiting" in lower or "not found" in lower or "disabled" in lower or "off" in lower:
                 level = "warn"
-            elif "applied" in lower or "enabled" in lower or "ready" in lower:
+            elif "applied" in lower or "enabled" in lower or "ready" in lower or "target" in lower:
                 level = "ready" if status["config_exists"] else "warn"
         self._set_status_indicator(level, text)
 
@@ -425,6 +482,9 @@ class AudioLabWindow(QMainWindow):
         for slider, gain in zip(self.sliders, profile.graphic_gains):
             slider.setValue(round(gain))
         self._reload_band_rows()
+        if hasattr(self, "apo_target_pattern"):
+            self.apo_target_pattern.setText(getattr(self.profile, "apo_device_pattern", ""))
+            self._refresh_apo_devices()
         if not apply_to_apo:
             return
         config = discover_apo_config()

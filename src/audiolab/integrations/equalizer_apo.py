@@ -69,6 +69,47 @@ def discover_apo_editor() -> Path | None:
     return None
 
 
+def list_windows_playback_devices() -> list[dict]:
+    if os.name != "nt":
+        return []
+    devices = []
+    try:
+        import winreg
+        root = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, root) as render:
+            count = winreg.QueryInfoKey(render)[0]
+            for i in range(count):
+                try:
+                    guid = winreg.EnumKey(render, i)
+                except OSError:
+                    continue
+                props_path = f"{root}\\{guid}\\Properties"
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, props_path) as props:
+                        def read(name):
+                            try:
+                                value, _ = winreg.QueryValueEx(props, name)
+                                return str(value).strip()
+                            except OSError:
+                                return ""
+                        friendly = read("{a45c254e-df1c-4efd-8020-67d146a850e0},14")
+                        desc = read("{a45c254e-df1c-4efd-8020-67d146a850e0},2")
+                        iface = read("{b3f8fa53-0004-438e-9003-51a46e139bfc},6")
+                except OSError:
+                    continue
+                name = friendly or desc or iface
+                if not name:
+                    continue
+                label = name
+                if iface and iface != name:
+                    label = f"{name} [{iface}]"
+                devices.append({"id": guid, "name": name, "interface": iface, "label": label})
+    except Exception:
+        return []
+    devices.sort(key=lambda d: d["label"].casefold())
+    return devices
+
+
 def get_apo_status() -> dict:
     settings = load_app_settings()
     config = discover_apo_config()
@@ -147,9 +188,15 @@ def export_config(profile: EqualizerProfile, path: Path) -> None:
     path.write_text(render_config(profile), encoding="utf-8")
 
 
+def resolve_device_pattern(profile: EqualizerProfile) -> str:
+    if profile.apo_device_pattern.strip():
+        return profile.apo_device_pattern.strip()
+    return next((headphone.apo_device_pattern for headphone in HEADPHONES
+                 if headphone.id == profile.device_id), "all")
+
+
 def managed_block(profile: EqualizerProfile) -> str:
-    pattern = next((headphone.apo_device_pattern for headphone in HEADPHONES
-                    if headphone.id == profile.device_id), "all")
+    pattern = resolve_device_pattern(profile)
     scope = f"Device: {pattern}\nStage: post-mix\nChannel: all\n"
     return f"{BEGIN_MARKER}\n{scope}{render_config(profile).rstrip()}\n{END_MARKER}"
 

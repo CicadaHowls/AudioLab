@@ -1,6 +1,6 @@
 from audiolab.integrations.equalizer_apo import (
     END_MARKER, BEGIN_MARKER, apply_profile_to_config, discover_apo_config,
-    get_apo_status, merge_managed_block, record_apply, remember_config_path, render_config,
+    get_apo_status, merge_managed_block, record_apply, remember_config_path, render_config, resolve_device_pattern,
 )
 from audiolab.models.profile import EqualizerProfile
 import pytest
@@ -83,3 +83,10 @@ def test_get_apo_status_reports_missing_config(tmp_path, monkeypatch):
     status = get_apo_status()
     assert status["config_path"] is None
     assert status["block_present"] is False
+
+
+def test_profile_specific_device_pattern_overrides_headset_default():
+    profile = EqualizerProfile("nova", "arctis_nova_7", apo_device_pattern="My Custom Output")
+    merged = merge_managed_block("", profile)
+    assert "Device: My Custom Output" in merged
+    assert resolve_device_pattern(profile) == "My Custom Output"
