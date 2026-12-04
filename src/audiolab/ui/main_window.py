@@ -2,7 +2,7 @@ import sys
 from pathlib import Path
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtCore import QTimer
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
     QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QPushButton, QSlider,
@@ -13,7 +13,7 @@ from audiolab.services.calibration import QUESTIONS, make_personal_profile, writ
 from audiolab.services.game_profiles import make_game_profile
 from audiolab.services.game_detection import find_running_game_profile, running_process_names
 from audiolab.integrations.equalizer_apo import (
-    apply_profile_to_config, discover_apo_config, export_config, get_apo_status, remember_config_path,
+    apply_profile_to_config, discover_apo_config, discover_apo_editor, export_config, get_apo_status, remember_config_path,
 )
 from audiolab.services.native_bridge import (
     export_profile_for_native, native_bridge_enabled, native_config_path, set_native_bridge_enabled,
@@ -82,8 +82,14 @@ class AudioLabWindow(QMainWindow):
         self.apo_status.setStyleSheet("padding: 6px 8px; border-radius: 4px;")
         refresh_status = QPushButton("Refresh APO status")
         refresh_status.clicked.connect(lambda: self._refresh_apo_status())
+        open_config = QPushButton("Open APO config")
+        open_config.clicked.connect(self._open_apo_config)
+        open_editor = QPushButton("Open APO Editor")
+        open_editor.clicked.connect(self._open_apo_editor)
         status_row.addWidget(self.apo_status, 1)
         status_row.addWidget(refresh_status)
+        status_row.addWidget(open_config)
+        status_row.addWidget(open_editor)
         layout.addLayout(status_row)
         save = QPushButton("Save profile")
         save.clicked.connect(self.save_profile)
@@ -170,16 +176,32 @@ class AudioLabWindow(QMainWindow):
         self.apo_status.setStyleSheet(
             f"padding: 6px 8px; border-radius: 4px; background: {bg}; color: {fg}; border: 1px solid {dot};")
         icon = self._make_status_icon(dot)
-        self.setWindowIcon(icon)
         if hasattr(self, "tray") and self.tray is not None:
             self.tray.setIcon(icon)
             self.tray.setToolTip(f"AudioLab - {text}")
+        # Keep the branded window icon; status is visible in the status bar and tray tooltip.
+        app_icon = self._app_icon_path()
+        self.setWindowIcon(QIcon(str(app_icon)) if app_icon else icon)
+
+    def _app_icon_path(self) -> Path | None:
+        candidates = [
+            Path(__file__).resolve().parents[3] / "assets" / "audiolab.ico",
+            Path.cwd() / "assets" / "audiolab.ico",
+        ]
+        for candidate in candidates:
+            if candidate.exists():
+                return candidate
+        return None
 
     def _setup_tray(self):
         self.tray = None
+        icon_path = self._app_icon_path()
+        if icon_path:
+            self.setWindowIcon(QIcon(str(icon_path)))
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
-        self.tray = QSystemTrayIcon(self._make_status_icon("#b26a00"), self)
+        icon = QIcon(str(icon_path)) if icon_path else self._make_status_icon("#b26a00")
+        self.tray = QSystemTrayIcon(icon, self)
         self.tray.setToolTip("AudioLab")
         menu = QMenu(self)
         show_action = QAction("Show AudioLab", self)
@@ -188,11 +210,18 @@ class AudioLabWindow(QMainWindow):
         apply_action.triggered.connect(self.apply_to_apo)
         refresh_action = QAction("Refresh APO status", self)
         refresh_action.triggered.connect(lambda: self._refresh_apo_status())
+        open_config_action = QAction("Open APO config folder", self)
+        open_config_action.triggered.connect(self._open_apo_config)
+        open_editor_action = QAction("Open APO Editor/Configurator", self)
+        open_editor_action.triggered.connect(self._open_apo_editor)
         quit_action = QAction("Quit", self)
         quit_action.triggered.connect(QApplication.instance().quit)
         menu.addAction(show_action)
         menu.addAction(apply_action)
         menu.addAction(refresh_action)
+        menu.addSeparator()
+        menu.addAction(open_config_action)
+        menu.addAction(open_editor_action)
         menu.addSeparator()
         menu.addAction(quit_action)
         self.tray.setContextMenu(menu)
@@ -216,6 +245,32 @@ class AudioLabWindow(QMainWindow):
             event.ignore()
             return
         super().closeEvent(event)
+
+    def _open_apo_config(self):
+        status = get_apo_status()
+        config = status["config_path"]
+        if config and config.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(config.parent)))
+            self._refresh_apo_status(f"Opened APO config folder: {config.parent}")
+            return
+        if status["install_dir"] and status["install_dir"].exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(status["install_dir"])))
+            self._refresh_apo_status(f"Opened APO install folder: {status['install_dir']}")
+            return
+        self._refresh_apo_status("APO config not found")
+
+    def _open_apo_editor(self):
+        editor = discover_apo_editor()
+        if editor and editor.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(editor)))
+            self._refresh_apo_status(f"Opened {editor.name}")
+            return
+        status = get_apo_status()
+        if status["install_dir"] and status["install_dir"].exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(status["install_dir"])))
+            self._refresh_apo_status("APO Editor/Configurator not found; opened install folder")
+            return
+        self._refresh_apo_status("APO Editor/Configurator not found")
 
     def _refresh_apo_status(self, message: str | None = None):
         status = get_apo_status()

@@ -28,10 +28,53 @@ def record_apply(config_path: Path, profile: EqualizerProfile, backup_path: Path
     return settings
 
 
+def discover_apo_install_dir() -> Path | None:
+    if os.name != "nt":
+        return None
+    candidates: list[Path] = []
+    try:
+        import winreg
+        for key_name in (r"SOFTWARE\EqualizerAPO", r"SOFTWARE\WOW6432Node\EqualizerAPO"):
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_name) as key:
+                    for value_name in ("InstallPath", "ConfigPath"):
+                        try:
+                            value, _ = winreg.QueryValueEx(key, value_name)
+                        except OSError:
+                            continue
+                        p = Path(value)
+                        candidates.append(p if p.is_dir() else p.parent)
+            except OSError:
+                continue
+    except ImportError:
+        pass
+    for env in ("ProgramFiles", "ProgramFiles(x86)"):
+        base = os.environ.get(env)
+        if base:
+            candidates.append(Path(base) / "EqualizerAPO")
+    for candidate in candidates:
+        if candidate and candidate.exists():
+            return candidate
+    return None
+
+
+def discover_apo_editor() -> Path | None:
+    install_dir = discover_apo_install_dir()
+    if install_dir is None:
+        return None
+    for name in ("Editor.exe", "Configurator.exe"):
+        path = install_dir / name
+        if path.is_file():
+            return path
+    return None
+
+
 def get_apo_status() -> dict:
     settings = load_app_settings()
     config = discover_apo_config()
     configured = Path(settings.get("equalizer_apo_config", "")) if settings.get("equalizer_apo_config") else None
+    install_dir = discover_apo_install_dir()
+    editor = discover_apo_editor()
     status = {
         "config_path": config,
         "configured_path": configured,
@@ -41,6 +84,8 @@ def get_apo_status() -> dict:
         "last_profile": settings.get("apo_last_applied_profile"),
         "last_device": settings.get("apo_last_applied_device"),
         "last_applied_at": settings.get("apo_last_applied_at"),
+        "install_dir": install_dir,
+        "editor_path": editor,
     }
     if config and config.is_file():
         try:

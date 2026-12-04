@@ -25,6 +25,14 @@ python -m audiolab
 
 Run the tests with `python -m pytest`.
 
+To create a desktop shortcut you can pin to the taskbar:
+
+```powershell
+.\scripts\create_taskbar_shortcut.ps1
+```
+
+The shortcut launches the local `.venv` with `-m audiolab` and uses `assets\audiolab.ico`.
+
 ## Native system-wide plan
 
 Phase 0 planning docs live in `docs/`:
