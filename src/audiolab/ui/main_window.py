@@ -1,4 +1,5 @@
 import sys
+from copy import deepcopy
 from pathlib import Path
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtCore import QTimer
@@ -40,6 +41,11 @@ class AudioLabWindow(QMainWindow):
         self.audio_output = QAudioOutput(self)
         self.player = QMediaPlayer(self)
         self.player.setAudioOutput(self.audio_output)
+        self._ab_test_active = False
+        self._ab_test_restore_profile = None
+        self._ab_test_timer = QTimer(self)
+        self._ab_test_timer.setSingleShot(True)
+        self._ab_test_timer.timeout.connect(self._stop_ab_test)
         self.device = QComboBox()
         for headset in HEADPHONES:
             self.device.addItem(headset.name, headset.id)
@@ -90,16 +96,23 @@ class AudioLabWindow(QMainWindow):
         apply_apo.clicked.connect(self.apply_to_apo)
         check = QPushButton("Check audio is affected")
         check.clicked.connect(self._show_diagnostics)
+        self.ab_test_btn = QPushButton("A/B test sound (obvious)")
+        self.ab_test_btn.setToolTip("Temporarily applies a very obvious EQ and plays a tone. Auto-restores after 12s or on click.")
+        self.ab_test_btn.clicked.connect(self._toggle_ab_test)
         refresh_status = QPushButton("Refresh status")
         refresh_status.clicked.connect(lambda: self._refresh_apo_status())
         open_config = QPushButton("Open APO config")
         open_config.clicked.connect(self._open_apo_config)
         open_editor = QPushButton("Open APO Editor")
         open_editor.clicked.connect(self._open_apo_editor)
-        for w in (apply_apo, check, refresh_status, open_config, open_editor):
+        for w in (apply_apo, check, self.ab_test_btn, refresh_status, open_config, open_editor):
             status_actions.addWidget(w)
         status_actions.addStretch(1)
         status_layout.addLayout(status_actions)
+        self.ab_test_label = QLabel("")
+        self.ab_test_label.setWordWrap(True)
+        self.ab_test_label.setStyleSheet("color:#8a2b00; font-weight:600;")
+        status_layout.addWidget(self.ab_test_label)
 
         target_row = QHBoxLayout()
         target_row.addWidget(QLabel("APO target device pattern"))
@@ -343,8 +356,9 @@ class AudioLabWindow(QMainWindow):
         lines.append("How to verify audio is affected:")
         lines.append("1. Click Apply to Equalizer APO (or enable Auto-apply).")
         lines.append("2. In Equalizer APO Configurator, confirm your output device is checked/enabled.")
-        lines.append("3. Make an obvious temporary change (e.g. set 1 kHz to +6 dB), apply, and listen.")
-        lines.append("4. If no change, confirm the APO target matches the device name in Configurator and that AudioLab include is present in config.txt.")
+        lines.append("3. Click 'A/B test sound (obvious)' in AudioLab, or manually set 1 kHz to +6 dB and apply.")
+        lines.append("4. While the test tone plays, you should hear a very obvious change. Click again to restore.")
+        lines.append("5. If no change, confirm target matches the actual output device and no other app (GG/Sonar/Dolby/etc.) is overriding that endpoint.")
         msg = QMessageBox(self)
         msg.setWindowTitle("AudioLab diagnostics")
         msg.setIcon(QMessageBox.Information if diag["ok"] else QMessageBox.Warning)
@@ -352,6 +366,63 @@ class AudioLabWindow(QMainWindow):
         msg.setDetailedText("\n".join(lines))
         msg.setInformativeText("All checks passed." if diag["ok"] else "Some checks need attention. Open Details for steps.")
         msg.exec()
+
+    def _toggle_ab_test(self):
+        if self._ab_test_active:
+            self._stop_ab_test()
+            return
+        self._start_ab_test()
+
+    def _start_ab_test(self):
+        config = discover_apo_config()
+        if config is None:
+            QMessageBox.warning(self, "Equalizer APO not found", "Could not find Equalizer APO config.txt. Install/locate Equalizer APO first.")
+            return
+        self._ab_test_restore_profile = deepcopy(self.profile)
+        test_profile = deepcopy(self.profile)
+        test_profile.name = f"{self.profile.name} [A/B TEST]"
+        # Very obvious curve: cut lows/highs, boost mids hard.
+        test_profile.graphic_gains = [-12, -10, -6, 0, 4, 8, 8, 4, -4, -8]
+        test_profile.preamp_db = min(test_profile.preamp_db, -3.0)
+        try:
+            backup = apply_profile_to_config(test_profile, config)
+            remember_config_path(config)
+        except Exception as error:
+            self._ab_test_restore_profile = None
+            QMessageBox.warning(self, "A/B test failed", f"Could not apply test profile: {error}")
+            return
+        self._ab_test_active = True
+        self.ab_test_btn.setText("Stop A/B test (restore)")
+        self.ab_test_label.setText("A/B TEST ACTIVE: obvious EQ applied. Playing test tone. Click Stop A/B test to restore.")
+        self._refresh_apo_status("A/B test active")
+        # Play a mid tone where boost is obvious.
+        self.play_tone(1000, 0.0)
+        self._ab_test_timer.start(12000)
+
+    def _stop_ab_test(self):
+        self._ab_test_timer.stop()
+        if not self._ab_test_active:
+            self.ab_test_btn.setText("A/B test sound (obvious)")
+            self.ab_test_label.setText("")
+            return
+        restore = self._ab_test_restore_profile
+        self._ab_test_active = False
+        self._ab_test_restore_profile = None
+        self.ab_test_btn.setText("A/B test sound (obvious)")
+        self.ab_test_label.setText("")
+        self.player.stop()
+        if restore is None:
+            return
+        config = discover_apo_config()
+        if config is None:
+            QMessageBox.warning(self, "Could not restore", "Could not find Equalizer APO config to restore your profile.")
+            return
+        try:
+            apply_profile_to_config(restore, config)
+            remember_config_path(config)
+            self._refresh_apo_status("A/B test restored")
+        except Exception as error:
+            QMessageBox.warning(self, "Could not restore profile", f"A/B test ended but restore failed: {error}\n\nClick Apply to Equalizer APO to reapply your profile.")
 
     def _open_apo_config(self):
         status = get_apo_status()
