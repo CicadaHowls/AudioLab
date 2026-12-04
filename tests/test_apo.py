@@ -90,3 +90,18 @@ def test_profile_specific_device_pattern_overrides_headset_default():
     merged = merge_managed_block("", profile)
     assert "Device: My Custom Output" in merged
     assert resolve_device_pattern(profile) == "My Custom Output"
+
+
+def test_apply_skips_unchanged_managed_block(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    config = tmp_path / "config.txt"
+    config.write_text("# user config\n", encoding="utf-8")
+    profile = EqualizerProfile("Nova profile", "arctis_nova_7")
+    backup = apply_profile_to_config(profile, config)
+    assert backup is not None
+    mtime = config.stat().st_mtime_ns
+    result = apply_profile_to_config(profile, config)
+    assert result is None
+    assert config.stat().st_mtime_ns == mtime
+    status = get_apo_status()
+    assert status["last_apply_status"] == "unchanged"

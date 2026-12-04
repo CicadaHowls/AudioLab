@@ -357,6 +357,8 @@ class AudioLabWindow(QMainWindow):
                 level = "error"
             elif "waiting" in lower or "not found" in lower or "disabled" in lower or "off" in lower:
                 level = "warn"
+            elif "no changes needed" in lower:
+                level = "ready" if status["config_exists"] else "warn"
             elif "applied" in lower or "enabled" in lower or "ready" in lower or "target" in lower:
                 level = "ready" if status["config_exists"] else "warn"
         self._set_status_indicator(level, text)
@@ -387,7 +389,10 @@ class AudioLabWindow(QMainWindow):
             remember_config_path(config)
             self._sync_native_bridge()
             self.settings = load_app_settings()
-            self._refresh_apo_status(f"Auto-applied {self.profile.name}")
+            if backup is None:
+                self._refresh_apo_status(f"No changes needed for {self.profile.name}")
+            else:
+                self._refresh_apo_status(f"Auto-applied {self.profile.name}")
         except (OSError, UnicodeError, ValueError) as error:
             self._refresh_apo_status(f"Auto-apply failed: {error}")
 
@@ -493,10 +498,13 @@ class AudioLabWindow(QMainWindow):
             self.game_status.setText("Game profile selected; apply APO once to set its config path.")
             return
         try:
-            apply_profile_to_config(profile, config)
+            backup = apply_profile_to_config(profile, config)
             remember_config_path(config)
             self._sync_native_bridge()
-            self.game_status.setText(f"Active game profile: {profile.name}")
+            if backup is None:
+                self.game_status.setText(f"Active game profile already applied: {profile.name}")
+            else:
+                self.game_status.setText(f"Active game profile: {profile.name}")
         except (OSError, UnicodeError, ValueError) as error:
             self.game_status.setText(f"Could not apply {profile.name}: {error}")
 
@@ -669,6 +677,11 @@ class AudioLabWindow(QMainWindow):
             backup = apply_profile_to_config(self.profile, config_path)
             remember_config_path(config_path)
             self.settings = load_app_settings()
+            if backup is None:
+                self._refresh_apo_status(f"No changes needed for {self.profile.name}")
+                QMessageBox.information(self, "No changes needed",
+                                        f"{self.profile.name} is already applied to:\n{config_path}")
+                return
             self._refresh_apo_status(f"Applied {self.profile.name}")
         except (OSError, UnicodeError, ValueError) as error:
             self._refresh_apo_status(f"Apply failed: {error}")

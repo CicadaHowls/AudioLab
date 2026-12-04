@@ -16,12 +16,13 @@ def remember_config_path(config_path: Path) -> None:
     save_app_settings(settings)
 
 
-def record_apply(config_path: Path, profile: EqualizerProfile, backup_path: Path | None = None) -> dict:
+def record_apply(config_path: Path, profile: EqualizerProfile, backup_path: Path | None = None, status: str = "applied") -> dict:
     settings = load_app_settings()
     settings["equalizer_apo_config"] = str(config_path)
     settings["apo_last_applied_profile"] = profile.name
     settings["apo_last_applied_device"] = profile.device_id
     settings["apo_last_applied_at"] = datetime.now().isoformat(timespec="seconds")
+    settings["apo_last_apply_status"] = status
     if backup_path is not None:
         settings["apo_last_backup"] = str(backup_path)
     save_app_settings(settings)
@@ -139,6 +140,7 @@ def get_apo_status() -> dict:
         "last_profile": settings.get("apo_last_applied_profile"),
         "last_device": settings.get("apo_last_applied_device"),
         "last_applied_at": settings.get("apo_last_applied_at"),
+        "last_apply_status": settings.get("apo_last_apply_status"),
         "install_dir": install_dir,
         "editor_path": editor,
     }
@@ -231,8 +233,11 @@ def merge_managed_block(config_text: str, profile: EqualizerProfile) -> str:
     return f"{config_text[:start]}{block}{config_text[end:]}"
 
 
-def apply_profile_to_config(profile: EqualizerProfile, config_path: Path) -> Path:
-    """Back up the APO config once, then atomically update AudioLab's marked block."""
+def apply_profile_to_config(profile: EqualizerProfile, config_path: Path) -> Path | None:
+    """Back up the APO config once, then atomically update AudioLab's marked block.
+
+    Returns backup path when config was written, or None when the managed block was already up to date.
+    """
     config_path = Path(config_path)
     if config_path.name.casefold() != "config.txt":
         raise ValueError("Select Equalizer APO's main config.txt file, not a standalone exported profile.")
@@ -240,6 +245,14 @@ def apply_profile_to_config(profile: EqualizerProfile, config_path: Path) -> Pat
     has_bom = original_bytes.startswith(b"\xef\xbb\xbf")
     text = original_bytes.decode("utf-8-sig")
     updated = merge_managed_block(text, profile)
+    target = ("\ufeff" + updated) if has_bom else updated
+    if target == text if not has_bom else target == original_bytes.decode("utf-8-sig"):
+        # Compare normalized text content; BOM presence preserved above.
+        pass
+    existing_normalized = original_bytes.decode("utf-8-sig")
+    if updated == existing_normalized:
+        record_apply(config_path, profile, status="unchanged")
+        return None
 
     backup_path = config_path.with_name(config_path.name + ".audiolab-backup")
     if BEGIN_MARKER not in text and backup_path.exists():
@@ -257,5 +270,5 @@ def apply_profile_to_config(profile: EqualizerProfile, config_path: Path) -> Pat
     finally:
         if temp_path.exists():
             temp_path.unlink()
-    record_apply(config_path, profile, backup_path)
+    record_apply(config_path, profile, backup_path, status="applied")
     return backup_path
