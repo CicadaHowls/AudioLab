@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBo
 from audiolab.models.profile import EqualizerProfile, HEADPHONES, GRAPHIC_FREQUENCIES, PeakingBand
 from audiolab.services.storage import ProfileStore, config_path, load_app_settings, save_app_settings
 from audiolab.services.startup import is_startup_enabled, set_startup_enabled
+from audiolab import __version__
 from audiolab.services.calibration import QUESTIONS, make_personal_profile, write_test_tone
 from audiolab.services.game_profiles import make_game_profile
 from audiolab.services.game_detection import find_running_game_profile, running_process_names
@@ -122,7 +123,9 @@ class AudioLabWindow(QMainWindow):
         apply_apo.clicked.connect(self.apply_to_apo)
         export_native = QPushButton("Export native config")
         export_native.clicked.connect(self.export_native_config)
-        actions = QHBoxLayout(); actions.addWidget(save); actions.addWidget(export); actions.addWidget(apply_apo); actions.addWidget(export_native)
+        about = QPushButton("About")
+        about.clicked.connect(self._show_about)
+        actions = QHBoxLayout(); actions.addWidget(save); actions.addWidget(export); actions.addWidget(apply_apo); actions.addWidget(export_native); actions.addWidget(about)
         layout.addLayout(actions)
         self.setCentralWidget(root)
         self.apo_apply_timer = QTimer(self)
@@ -272,6 +275,19 @@ class AudioLabWindow(QMainWindow):
             event.ignore()
             return
         super().closeEvent(event)
+
+    def _show_about(self):
+        status = get_apo_status()
+        cfg = status.get("config_path") or "not found"
+        managed = status.get("managed_file_path") or "n/a"
+        QMessageBox.information(
+            self,
+            "About AudioLab",
+            f"AudioLab {__version__}\n\n"
+            f"APO config: {cfg}\n"
+            f"Managed include: {managed}\n\n"
+            "Equalizer APO bridge is active for personal-use mode. Custom native APO/engine is the long-term path."
+        )
 
     def _open_apo_config(self):
         status = get_apo_status()
