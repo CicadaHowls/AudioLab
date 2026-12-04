@@ -45,8 +45,11 @@ def test_apply_makes_backup_and_updates_only_managed_section(tmp_path):
     assert backup.read_text(encoding="utf-8") == original
     apply_profile_to_config(EqualizerProfile("second", "device"), config)
     assert backup.read_text(encoding="utf-8") == original
-    assert "AudioLab profile: second" in config.read_text(encoding="utf-8")
-    assert "Include: other.txt" in config.read_text(encoding="utf-8")
+    cfg = config.read_text(encoding="utf-8")
+    managed = (tmp_path / "AudioLab" / "audiolab-managed.txt").read_text(encoding="utf-8")
+    assert "AudioLab profile: second" in managed
+    assert "Include: AudioLab/audiolab-managed.txt" in cfg
+    assert "Include: other.txt" in cfg
 
 
 def test_apply_rejects_standalone_export_file(tmp_path):
@@ -73,7 +76,8 @@ def test_apply_records_status(tmp_path, monkeypatch):
     status = get_apo_status()
     assert status["config_path"] == config
     assert status["config_exists"] is True
-    assert status["block_present"] is True
+    assert status["include_present"] is True
+    assert status["managed_file_present"] is True
     assert status["last_profile"] == "Nova profile"
 
 
@@ -105,3 +109,20 @@ def test_apply_skips_unchanged_managed_block(tmp_path, monkeypatch):
     assert config.stat().st_mtime_ns == mtime
     status = get_apo_status()
     assert status["last_apply_status"] == "unchanged"
+
+
+def test_apply_migrates_inline_block_to_include_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    config = tmp_path / "config.txt"
+    config.write_text(
+        "Preamp: 0 dB\n" + merge_managed_block("", EqualizerProfile("old", "arctis_nova_7")),
+        encoding="utf-8",
+    )
+    backup = apply_profile_to_config(EqualizerProfile("new", "arctis_nova_7"), config)
+    assert backup is not None
+    cfg = config.read_text(encoding="utf-8")
+    managed = (tmp_path / "AudioLab" / "audiolab-managed.txt").read_text(encoding="utf-8")
+    assert "# --- AudioLab managed include: START ---" in cfg
+    assert "Include: AudioLab/audiolab-managed.txt" in cfg
+    assert "# --- AudioLab managed EQ: START ---" not in cfg
+    assert "AudioLab profile: new" in managed

@@ -7,6 +7,8 @@ from audiolab.services.storage import load_app_settings, save_app_settings
 
 BEGIN_MARKER = "# --- AudioLab managed EQ: START ---"
 END_MARKER = "# --- AudioLab managed EQ: END ---"
+INCLUDE_BEGIN_MARKER = "# --- AudioLab managed include: START ---"
+INCLUDE_END_MARKER = "# --- AudioLab managed include: END ---"
 
 
 def remember_config_path(config_path: Path) -> None:
@@ -131,11 +133,15 @@ def get_apo_status() -> dict:
     configured = Path(settings.get("equalizer_apo_config", "")) if settings.get("equalizer_apo_config") else None
     install_dir = discover_apo_install_dir()
     editor = discover_apo_editor()
+    include_path = managed_include_path(config) if config else None
     status = {
         "config_path": config,
         "configured_path": configured,
         "config_exists": bool(config and config.is_file()),
         "block_present": False,
+        "include_present": False,
+        "managed_file_present": bool(include_path and include_path.is_file()),
+        "managed_file_path": include_path,
         "backup_path": Path(settings["apo_last_backup"]) if settings.get("apo_last_backup") else None,
         "last_profile": settings.get("apo_last_applied_profile"),
         "last_device": settings.get("apo_last_applied_device"),
@@ -148,8 +154,10 @@ def get_apo_status() -> dict:
         try:
             text = config.read_text(encoding="utf-8-sig")
             status["block_present"] = BEGIN_MARKER in text and END_MARKER in text
+            status["include_present"] = INCLUDE_BEGIN_MARKER in text and INCLUDE_END_MARKER in text
         except OSError:
             status["block_present"] = False
+            status["include_present"] = False
     return status
 
 
@@ -217,6 +225,39 @@ def managed_block(profile: EqualizerProfile) -> str:
     return f"{BEGIN_MARKER}\n{scope}{render_config(profile).rstrip()}\n{END_MARKER}"
 
 
+def managed_include_path(config_path: Path) -> Path:
+    return Path(config_path).parent / "AudioLab" / "audiolab-managed.txt"
+
+
+def _path_for_apo_config(config_path: Path, target: Path) -> str:
+    try:
+        rel = target.resolve().relative_to(Path(config_path).resolve().parent)
+        return rel.as_posix()
+    except Exception:
+        return str(target.resolve())
+
+
+def managed_include_block(config_path: Path, include_path: Path | None = None) -> str:
+    include_path = include_path or managed_include_path(config_path)
+    include_ref = _path_for_apo_config(config_path, include_path)
+    return f"{INCLUDE_BEGIN_MARKER}\nInclude: {include_ref}\n{INCLUDE_END_MARKER}"
+
+
+def merge_managed_include(config_text: str, config_path: Path, include_path: Path | None = None) -> str:
+    start = config_text.find(INCLUDE_BEGIN_MARKER)
+    end = config_text.find(INCLUDE_END_MARKER)
+    if (start == -1) != (end == -1):
+        raise ValueError("The config has an incomplete AudioLab include marker block; edit it manually before applying.")
+    block = managed_include_block(config_path, include_path)
+    if start == -1:
+        separator = "" if not config_text or config_text.endswith(("\n", "\r")) else "\n"
+        return f"{config_text}{separator}{block}\n"
+    if end < start:
+        raise ValueError("AudioLab include markers are out of order; edit them manually before applying.")
+    end += len(INCLUDE_END_MARKER)
+    return f"{config_text[:start]}{block}{config_text[end:]}"
+
+
 def merge_managed_block(config_text: str, profile: EqualizerProfile) -> str:
     """Replace AudioLab's block while preserving all other APO configuration."""
     start = config_text.find(BEGIN_MARKER)
@@ -234,9 +275,9 @@ def merge_managed_block(config_text: str, profile: EqualizerProfile) -> str:
 
 
 def apply_profile_to_config(profile: EqualizerProfile, config_path: Path) -> Path | None:
-    """Back up the APO config once, then atomically update AudioLab's marked block.
+    """Back up APO config once, write AudioLab-managed include file, and update only AudioLab markers.
 
-    Returns backup path when config was written, or None when the managed block was already up to date.
+    Returns backup path when config or managed include file changed, or None when already up to date.
     """
     config_path = Path(config_path)
     if config_path.name.casefold() != "config.txt":
@@ -244,31 +285,60 @@ def apply_profile_to_config(profile: EqualizerProfile, config_path: Path) -> Pat
     original_bytes = config_path.read_bytes()
     has_bom = original_bytes.startswith(b"\xef\xbb\xbf")
     text = original_bytes.decode("utf-8-sig")
-    updated = merge_managed_block(text, profile)
-    target = ("\ufeff" + updated) if has_bom else updated
-    if target == text if not has_bom else target == original_bytes.decode("utf-8-sig"):
-        # Compare normalized text content; BOM presence preserved above.
-        pass
-    existing_normalized = original_bytes.decode("utf-8-sig")
-    if updated == existing_normalized:
+
+    include_path = managed_include_path(config_path)
+    block = managed_block(profile)
+    include_path.parent.mkdir(parents=True, exist_ok=True)
+    existing_block = include_path.read_text(encoding="utf-8-sig") if include_path.is_file() else None
+
+    # Migrate legacy inline block to include-based layout while preserving other config.
+    updated = text
+    if BEGIN_MARKER in updated or END_MARKER in updated:
+        # Remove old inline managed block; merge_managed_block handles validation.
+        start = updated.find(BEGIN_MARKER)
+        end = updated.find(END_MARKER)
+        if (start == -1) != (end == -1):
+            raise ValueError("The config has an incomplete AudioLab marker block; edit it manually before applying.")
+        if start != -1:
+            if end < start:
+                raise ValueError("AudioLab config markers are out of order; edit them manually before applying.")
+            end += len(END_MARKER)
+            updated = f"{updated[:start].rstrip()}\n{updated[end:].lstrip()}" if updated[:start].strip() or updated[end:].strip() else ""
+    updated = merge_managed_include(updated, config_path, include_path)
+
+    config_changed = updated != text
+    include_changed = existing_block != block + "\n"
+    if not config_changed and not include_changed:
         record_apply(config_path, profile, status="unchanged")
         return None
 
     backup_path = config_path.with_name(config_path.name + ".audiolab-backup")
-    if BEGIN_MARKER not in text and backup_path.exists():
+    had_managed_markers = BEGIN_MARKER in text or END_MARKER in text or INCLUDE_BEGIN_MARKER in text or INCLUDE_END_MARKER in text
+    if not had_managed_markers and backup_path.exists():
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         backup_path = config_path.with_name(config_path.name + f".audiolab-backup-{stamp}")
-    if not backup_path.exists():
+    if config_changed and not backup_path.exists():
         shutil.copy2(config_path, backup_path)
 
-    if has_bom:
-        updated = "\ufeff" + updated
-    temp_path = config_path.with_name(config_path.name + ".audiolab.tmp")
-    try:
-        temp_path.write_text(updated, encoding="utf-8", newline="")
-        os.replace(temp_path, config_path)
-    finally:
-        if temp_path.exists():
-            temp_path.unlink()
-    record_apply(config_path, profile, backup_path, status="applied")
-    return backup_path
+    if include_changed:
+        tmp_include = include_path.with_name(include_path.name + ".tmp")
+        try:
+            tmp_include.write_text(block + "\n", encoding="utf-8", newline="")
+            os.replace(tmp_include, include_path)
+        finally:
+            if tmp_include.exists():
+                tmp_include.unlink()
+
+    if config_changed:
+        if has_bom:
+            updated = "\ufeff" + updated
+        temp_path = config_path.with_name(config_path.name + ".audiolab.tmp")
+        try:
+            temp_path.write_text(updated, encoding="utf-8", newline="")
+            os.replace(temp_path, config_path)
+        finally:
+            if temp_path.exists():
+                temp_path.unlink()
+
+    record_apply(config_path, profile, backup_path if backup_path.exists() else None, status="applied")
+    return backup_path if backup_path.exists() else config_path

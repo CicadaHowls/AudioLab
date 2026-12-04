@@ -27,11 +27,12 @@ def test_auto_switch_applies_game_profile_then_restores_previous(
     window.auto_game_switch.setChecked(True)
     assert window.profile == game
     assert "Active game profile" in window.game_status.text()
-    assert "AudioLab profile: My RPG - Open World RPG" in config.read_text(encoding="utf-8")
+    managed = config.parent / "AudioLab" / "audiolab-managed.txt"
+    assert "AudioLab profile: My RPG - Open World RPG" in managed.read_text(encoding="utf-8")
 
     monkeypatch.setattr(main_window, "running_process_names", lambda: set())
     window._poll_game_profiles()
     assert window.profile == base
     assert "Game closed" in window.game_status.text()
-    assert "AudioLab profile: My listening profile" in config.read_text(encoding="utf-8")
+    assert "AudioLab profile: My listening profile" in managed.read_text(encoding="utf-8")
     window.game_timer.stop()
