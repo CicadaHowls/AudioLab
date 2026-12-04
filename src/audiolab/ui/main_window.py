@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBo
     QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget, QLineEdit, QFileDialog)
 from audiolab.models.profile import EqualizerProfile, HEADPHONES, GRAPHIC_FREQUENCIES, PeakingBand
 from audiolab.services.storage import ProfileStore, config_path, load_app_settings, save_app_settings
+from audiolab.services.startup import is_startup_enabled, set_startup_enabled
 from audiolab.services.calibration import QUESTIONS, make_personal_profile, write_test_tone
 from audiolab.services.game_profiles import make_game_profile
 from audiolab.services.game_detection import find_running_game_profile, running_process_names
@@ -70,10 +71,15 @@ class AudioLabWindow(QMainWindow):
         self.auto_apply_apo.setToolTip("After changes, automatically write AudioLab's managed block to Equalizer APO config (debounced).")
         self.auto_apply_apo.setChecked(bool(self.settings.get("auto_apply_apo", False)))
         self.auto_apply_apo.toggled.connect(self._auto_apply_apo_changed)
+        self.start_with_windows = QCheckBox("Start with Windows")
+        self.start_with_windows.setToolTip("Create/remove a Startup shortcut so AudioLab opens when you sign in.")
+        self.start_with_windows.setChecked(is_startup_enabled())
+        self.start_with_windows.toggled.connect(self._start_with_windows_changed)
         self.game_status = QLabel("Automatic game switching is off.")
         game_row.addWidget(self.auto_game_switch)
         game_row.addWidget(self.native_bridge)
         game_row.addWidget(self.auto_apply_apo)
+        game_row.addWidget(self.start_with_windows)
         game_row.addWidget(self.game_status, 1)
         layout.addLayout(game_row)
         layout.addWidget(self.stack, 1)
@@ -372,6 +378,21 @@ class AudioLabWindow(QMainWindow):
             self._schedule_auto_apply("Auto-apply enabled")
         else:
             self._refresh_apo_status("Auto-apply off")
+
+    def _start_with_windows_changed(self, enabled):
+        try:
+            path = set_startup_enabled(enabled)
+            self.settings = load_app_settings()
+            self.settings["start_with_windows"] = bool(enabled)
+            save_app_settings(self.settings)
+            self.settings = load_app_settings()
+            state = "enabled" if enabled else "disabled"
+            self.game_status.setText(f"Start with Windows {state}: {path}")
+        except Exception as error:
+            self.start_with_windows.blockSignals(True)
+            self.start_with_windows.setChecked(is_startup_enabled())
+            self.start_with_windows.blockSignals(False)
+            self.game_status.setText(f"Could not change startup setting: {error}")
 
     def _schedule_auto_apply(self, reason: str | None = None):
         if reason:
