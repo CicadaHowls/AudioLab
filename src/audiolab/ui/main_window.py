@@ -412,12 +412,18 @@ class AudioLabWindow(QMainWindow):
         level = "warn"
         pattern = resolve_device_pattern(self.profile)
         if config and status["config_exists"]:
-            if status["block_present"]:
+            if status.get("include_present") and status.get("managed_file_present"):
                 level = "ready"
                 state = "ready"
+            elif status.get("include_present"):
+                level = "warn"
+                state = "include present, managed EQ file missing"
+            elif status.get("block_present"):
+                level = "warn"
+                state = "legacy AudioLab block found - click Apply to migrate"
             else:
                 level = "warn"
-                state = "config found, AudioLab block missing"
+                state = "config found, AudioLab include missing"
             text = f"APO: {state} | {config}"
         elif status["configured_path"]:
             level = "error"
