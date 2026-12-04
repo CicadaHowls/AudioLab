@@ -108,4 +108,31 @@ void NativeEngine::ProcessInterleaved(double* samples, std::size_t frame_count, 
   }
 }
 
+void NativeEngine::ProcessInterleavedFloat(float* samples, std::size_t frame_count, std::size_t channels,
+                                           double sample_rate) {
+  if (samples == nullptr || frame_count == 0 || channels == 0) return;
+  if (channels_.size() != channels || sample_rate_ != sample_rate) {
+    Prepare(sample_rate, channels);
+  }
+
+  if (pending_.exchange(false, std::memory_order_acq_rel)) {
+    active_prepared_.store(pending_index_, std::memory_order_release);
+    pending_index_ = 1 - pending_index_;
+    RebuildFilters();
+  }
+
+  const auto& prepared = prepared_[active_prepared_.load(std::memory_order_acquire)];
+  const double preamp = prepared.preamp_linear;
+  for (std::size_t c = 0; c < channels; ++c) {
+    auto& state = channels_[c];
+    for (std::size_t f = 0; f < frame_count; ++f) {
+      double value = static_cast<double>(samples[f * channels + c]) * preamp;
+      for (auto& filter : state.filters) {
+        value = filter.ProcessSample(value);
+      }
+      samples[f * channels + c] = static_cast<float>(std::clamp(value, -1.0, 1.0));
+    }
+  }
+}
+
 }  // namespace audiolab::native

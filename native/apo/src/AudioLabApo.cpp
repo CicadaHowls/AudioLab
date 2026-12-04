@@ -154,14 +154,8 @@ STDMETHODIMP_(void) AudioLabApo::APOProcess(UINT32 u32NumInputConnections, APO_C
     return;
   }
 
-  // Dev scaffold: convert float32<->double for existing engine. Realtime-safe
-  // hardening (no heap alloc, in-place float path) is a required next step.
-  const size_t samples = static_cast<size_t>(frames) * channels_;
-  std::vector<double> tmp(samples);
   auto* fbuf = reinterpret_cast<float*>(out->pBuffer);
-  for (size_t i = 0; i < samples; ++i) tmp[i] = fbuf[i];
-  engine_.ProcessInterleaved(tmp.data(), frames, channels_, static_cast<double>(sample_rate_));
-  for (size_t i = 0; i < samples; ++i) fbuf[i] = static_cast<float>((std::max)(-1.0, (std::min)(1.0, tmp[i])));
+  engine_.ProcessInterleavedFloat(fbuf, frames, channels_, static_cast<double>(sample_rate_));
 }
 
 }  // namespace audiolab::apo

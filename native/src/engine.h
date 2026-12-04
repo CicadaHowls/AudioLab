@@ -25,6 +25,8 @@ class NativeEngine {
   // current format. Applies any pending config at buffer boundary.
   void ProcessInterleaved(double* samples, std::size_t frame_count, std::size_t channels,
                           double sample_rate);
+  void ProcessInterleavedFloat(float* samples, std::size_t frame_count, std::size_t channels,
+                               double sample_rate);
 
   // Preallocates channel/filter state for the negotiated host format.
   void Prepare(double sample_rate, std::size_t channels);
