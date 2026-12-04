@@ -36,6 +36,10 @@ if(WIN32 AND AUDIOLAB_BUILD_WASAPI_DIAG)
   add_executable(audiolab_wasapi_diag src/wasapi_diag_main.cpp)
   target_link_libraries(audiolab_wasapi_diag PRIVATE audiolab_native_core ole32 avrt)
   target_compile_options(audiolab_wasapi_diag PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc>)
+
+  add_executable(audiolab_capture_diag src/wasapi_capture_diag_main.cpp)
+  target_link_libraries(audiolab_capture_diag PRIVATE audiolab_native_core ole32 avrt)
+  target_compile_options(audiolab_capture_diag PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /EHsc>)
 endif()
 
 if(AUDIOLAB_BUILD_WINDOWS_APO)
