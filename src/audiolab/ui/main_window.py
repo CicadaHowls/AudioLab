@@ -2,17 +2,18 @@ import sys
 from pathlib import Path
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtCore import QTimer
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
-    QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QSlider,
-    QStackedWidget, QVBoxLayout, QWidget, QLineEdit, QFileDialog)
+    QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QPushButton, QSlider,
+    QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget, QLineEdit, QFileDialog)
 from audiolab.models.profile import EqualizerProfile, HEADPHONES, GRAPHIC_FREQUENCIES, PeakingBand
 from audiolab.services.storage import ProfileStore, config_path, load_app_settings, save_app_settings
 from audiolab.services.calibration import QUESTIONS, make_personal_profile, write_test_tone
 from audiolab.services.game_profiles import make_game_profile
 from audiolab.services.game_detection import find_running_game_profile, running_process_names
 from audiolab.integrations.equalizer_apo import (
-    apply_profile_to_config, discover_apo_config, export_config, remember_config_path,
+    apply_profile_to_config, discover_apo_config, export_config, get_apo_status, remember_config_path,
 )
 from audiolab.services.native_bridge import (
     export_profile_for_native, native_bridge_enabled, native_config_path, set_native_bridge_enabled,
@@ -64,12 +65,26 @@ class AudioLabWindow(QMainWindow):
         self.native_bridge.setToolTip("Write the validated native-engine.json contract for the in-development native Windows engine.")
         self.native_bridge.setChecked(native_bridge_enabled(self.settings))
         self.native_bridge.toggled.connect(self._native_bridge_changed)
+        self.auto_apply_apo = QCheckBox("Auto-apply to APO")
+        self.auto_apply_apo.setToolTip("After changes, automatically write AudioLab's managed block to Equalizer APO config (debounced).")
+        self.auto_apply_apo.setChecked(bool(self.settings.get("auto_apply_apo", False)))
+        self.auto_apply_apo.toggled.connect(self._auto_apply_apo_changed)
         self.game_status = QLabel("Automatic game switching is off.")
         game_row.addWidget(self.auto_game_switch)
         game_row.addWidget(self.native_bridge)
+        game_row.addWidget(self.auto_apply_apo)
         game_row.addWidget(self.game_status, 1)
         layout.addLayout(game_row)
         layout.addWidget(self.stack, 1)
+        status_row = QHBoxLayout()
+        self.apo_status = QLabel()
+        self.apo_status.setWordWrap(True)
+        self.apo_status.setStyleSheet("padding: 6px 8px; border-radius: 4px;")
+        refresh_status = QPushButton("Refresh APO status")
+        refresh_status.clicked.connect(lambda: self._refresh_apo_status())
+        status_row.addWidget(self.apo_status, 1)
+        status_row.addWidget(refresh_status)
+        layout.addLayout(status_row)
         save = QPushButton("Save profile")
         save.clicked.connect(self.save_profile)
         export = QPushButton("Export Equalizer APO config...")
@@ -81,12 +96,18 @@ class AudioLabWindow(QMainWindow):
         actions = QHBoxLayout(); actions.addWidget(save); actions.addWidget(export); actions.addWidget(apply_apo); actions.addWidget(export_native)
         layout.addLayout(actions)
         self.setCentralWidget(root)
+        self.apo_apply_timer = QTimer(self)
+        self.apo_apply_timer.setSingleShot(True)
+        self.apo_apply_timer.setInterval(500)
+        self.apo_apply_timer.timeout.connect(self._apply_pending_auto_apo)
         self.game_timer = QTimer(self)
         self.game_timer.setInterval(3000)
         self.game_timer.timeout.connect(self._poll_game_profiles)
+        self._setup_tray()
         if self.auto_game_switch.isChecked():
             self.game_timer.start()
             self.game_status.setText("Watching for saved game profiles...")
+        self._refresh_apo_status()
 
     def _current_profile(self):
         device_id = self.device.currentData() if hasattr(self, "device") else HEADPHONES[0].id
@@ -125,6 +146,137 @@ class AudioLabWindow(QMainWindow):
         for slider, gain in zip(self.sliders, self.profile.graphic_gains):
             slider.setValue(round(gain))
         self._reload_band_rows()
+        self._schedule_auto_apply(f"Profile selected: {profile.name}")
+
+    def _make_status_icon(self, color: str) -> QIcon:
+        pixmap = QPixmap(32, 32)
+        pixmap.fill(Qt.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setBrush(QColor(color))
+        painter.setPen(Qt.NoPen)
+        painter.drawEllipse(4, 4, 24, 24)
+        painter.end()
+        return QIcon(pixmap)
+
+    def _set_status_indicator(self, level: str, text: str):
+        colors = {
+            "ready": ("#1f7a1f", "#e8f5e9", "#1b5e20"),
+            "warn": ("#b26a00", "#fff8e1", "#7a4a00"),
+            "error": ("#b3261e", "#fdecea", "#7f1d1d"),
+        }
+        dot, bg, fg = colors.get(level, colors["warn"])
+        self.apo_status.setText(text)
+        self.apo_status.setStyleSheet(
+            f"padding: 6px 8px; border-radius: 4px; background: {bg}; color: {fg}; border: 1px solid {dot};")
+        icon = self._make_status_icon(dot)
+        self.setWindowIcon(icon)
+        if hasattr(self, "tray") and self.tray is not None:
+            self.tray.setIcon(icon)
+            self.tray.setToolTip(f"AudioLab - {text}")
+
+    def _setup_tray(self):
+        self.tray = None
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        self.tray = QSystemTrayIcon(self._make_status_icon("#b26a00"), self)
+        self.tray.setToolTip("AudioLab")
+        menu = QMenu(self)
+        show_action = QAction("Show AudioLab", self)
+        show_action.triggered.connect(self._show_from_tray)
+        apply_action = QAction("Apply to Equalizer APO", self)
+        apply_action.triggered.connect(self.apply_to_apo)
+        refresh_action = QAction("Refresh APO status", self)
+        refresh_action.triggered.connect(lambda: self._refresh_apo_status())
+        quit_action = QAction("Quit", self)
+        quit_action.triggered.connect(QApplication.instance().quit)
+        menu.addAction(show_action)
+        menu.addAction(apply_action)
+        menu.addAction(refresh_action)
+        menu.addSeparator()
+        menu.addAction(quit_action)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._tray_activated)
+        self.tray.show()
+
+    def _show_from_tray(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _tray_activated(self, reason):
+        if reason == QSystemTrayIcon.Trigger:
+            self._show_from_tray()
+
+    def closeEvent(self, event):
+        if hasattr(self, "tray") and self.tray is not None and self.tray.isVisible():
+            self.hide()
+            self.tray.showMessage("AudioLab", "AudioLab is still running in the system tray.",
+                                  QSystemTrayIcon.Information, 2500)
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+    def _refresh_apo_status(self, message: str | None = None):
+        status = get_apo_status()
+        config = status["config_path"]
+        level = "warn"
+        if config and status["config_exists"]:
+            if status["block_present"]:
+                level = "ready"
+                state = "ready"
+            else:
+                level = "warn"
+                state = "config found, AudioLab block missing"
+            text = f"APO: {state} | {config}"
+        elif status["configured_path"]:
+            level = "error"
+            text = f"APO: configured path missing | {status['configured_path']}"
+        else:
+            level = "warn"
+            text = "APO: not found (click Apply to Equalizer APO to locate config.txt)"
+        if status["last_profile"] and status["last_applied_at"]:
+            text += f" | last applied: {status['last_profile']} @ {status['last_applied_at']}"
+        if message:
+            text = f"{message} | {text}"
+            lower = message.lower()
+            if "failed" in lower or "missing" in lower or "denied" in lower:
+                level = "error"
+            elif "waiting" in lower or "not found" in lower or "disabled" in lower or "off" in lower:
+                level = "warn"
+            elif "applied" in lower or "enabled" in lower or "ready" in lower:
+                level = "ready" if status["config_exists"] else "warn"
+        self._set_status_indicator(level, text)
+
+    def _auto_apply_apo_changed(self, enabled):
+        self.settings = load_app_settings()
+        self.settings["auto_apply_apo"] = bool(enabled)
+        save_app_settings(self.settings)
+        self.settings = load_app_settings()
+        if enabled:
+            self._schedule_auto_apply("Auto-apply enabled")
+        else:
+            self._refresh_apo_status("Auto-apply off")
+
+    def _schedule_auto_apply(self, reason: str | None = None):
+        if reason:
+            self._refresh_apo_status(reason)
+        if hasattr(self, "auto_apply_apo") and self.auto_apply_apo.isChecked():
+            self.apo_apply_timer.start()
+
+    def _apply_pending_auto_apo(self):
+        config = discover_apo_config()
+        if config is None:
+            self._refresh_apo_status("Auto-apply waiting: APO config not found")
+            return
+        try:
+            backup = apply_profile_to_config(self.profile, config)
+            remember_config_path(config)
+            self._sync_native_bridge()
+            self.settings = load_app_settings()
+            self._refresh_apo_status(f"Auto-applied {self.profile.name}")
+        except (OSError, UnicodeError, ValueError) as error:
+            self._refresh_apo_status(f"Auto-apply failed: {error}")
 
     def _native_bridge_changed(self, enabled):
         self.settings = set_native_bridge_enabled(enabled)
@@ -281,10 +433,12 @@ class AudioLabWindow(QMainWindow):
         band = PeakingBand(1000)
         self.profile.parametric_bands.append(band)
         self._add_band_row(len(self.profile.parametric_bands) - 1, band)
+        self._schedule_auto_apply("Band added")
 
     def _band_changed(self, index, attr, value):
         setattr(self.profile.parametric_bands[index], attr, value)
         self.response_graph.update()
+        self._schedule_auto_apply("Parametric EQ changed")
 
     def _tools_page(self):
         page = QWidget(); layout = QVBoxLayout(page)
@@ -329,6 +483,7 @@ class AudioLabWindow(QMainWindow):
         self.profile.graphic_gains[index] = float(value)
         if hasattr(self, "response_graph"):
             self.response_graph.update()
+        self._schedule_auto_apply("EQ changed")
 
     def _sync_native_bridge(self):
         if native_bridge_enabled(self.settings):
@@ -341,6 +496,7 @@ class AudioLabWindow(QMainWindow):
         self.store.save(self.profiles)
         self._refresh_profile_choices(self.profile.name)
         self._sync_native_bridge()
+        self._schedule_auto_apply("Profile saved")
         QMessageBox.information(self, "Saved", "Profile saved on this PC.")
 
     def create_personal(self):
@@ -348,6 +504,7 @@ class AudioLabWindow(QMainWindow):
         self._reload_band_rows()
         for slider, gain in zip(self.sliders, self.profile.graphic_gains): slider.setValue(round(gain))
         self.stack.setCurrentIndex(0)
+        self._schedule_auto_apply("Personal profile created")
 
     def create_game_profile(self):
         name = self.game_name.text().strip() or "My game"
@@ -361,6 +518,7 @@ class AudioLabWindow(QMainWindow):
         self._reload_band_rows()
         for slider, gain in zip(self.sliders, self.profile.graphic_gains): slider.setValue(round(gain))
         self.stack.setCurrentIndex(0)
+        self._schedule_auto_apply("Game profile created")
 
     def export_apo(self):
         path, _ = QFileDialog.getSaveFileName(self, "Export Equalizer APO config", "audiolab.txt", "Text files (*.txt)")
@@ -394,7 +552,10 @@ class AudioLabWindow(QMainWindow):
         try:
             backup = apply_profile_to_config(self.profile, config_path)
             remember_config_path(config_path)
+            self.settings = load_app_settings()
+            self._refresh_apo_status(f"Applied {self.profile.name}")
         except (OSError, UnicodeError, ValueError) as error:
+            self._refresh_apo_status(f"Apply failed: {error}")
             QMessageBox.critical(self, "Could not apply profile", str(error))
             return
         QMessageBox.information(

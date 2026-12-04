@@ -16,6 +16,41 @@ def remember_config_path(config_path: Path) -> None:
     save_app_settings(settings)
 
 
+def record_apply(config_path: Path, profile: EqualizerProfile, backup_path: Path | None = None) -> dict:
+    settings = load_app_settings()
+    settings["equalizer_apo_config"] = str(config_path)
+    settings["apo_last_applied_profile"] = profile.name
+    settings["apo_last_applied_device"] = profile.device_id
+    settings["apo_last_applied_at"] = datetime.now().isoformat(timespec="seconds")
+    if backup_path is not None:
+        settings["apo_last_backup"] = str(backup_path)
+    save_app_settings(settings)
+    return settings
+
+
+def get_apo_status() -> dict:
+    settings = load_app_settings()
+    config = discover_apo_config()
+    configured = Path(settings.get("equalizer_apo_config", "")) if settings.get("equalizer_apo_config") else None
+    status = {
+        "config_path": config,
+        "configured_path": configured,
+        "config_exists": bool(config and config.is_file()),
+        "block_present": False,
+        "backup_path": Path(settings["apo_last_backup"]) if settings.get("apo_last_backup") else None,
+        "last_profile": settings.get("apo_last_applied_profile"),
+        "last_device": settings.get("apo_last_applied_device"),
+        "last_applied_at": settings.get("apo_last_applied_at"),
+    }
+    if config and config.is_file():
+        try:
+            text = config.read_text(encoding="utf-8-sig")
+            status["block_present"] = BEGIN_MARKER in text and END_MARKER in text
+        except OSError:
+            status["block_present"] = False
+    return status
+
+
 def _valid_config(path: Path) -> bool:
     return path.name.casefold() == "config.txt" and path.is_file()
 
@@ -116,4 +151,5 @@ def apply_profile_to_config(profile: EqualizerProfile, config_path: Path) -> Pat
     finally:
         if temp_path.exists():
             temp_path.unlink()
+    record_apply(config_path, profile, backup_path)
     return backup_path

@@ -1,6 +1,6 @@
 from audiolab.integrations.equalizer_apo import (
     END_MARKER, BEGIN_MARKER, apply_profile_to_config, discover_apo_config,
-    merge_managed_block, remember_config_path, render_config,
+    get_apo_status, merge_managed_block, record_apply, remember_config_path, render_config,
 )
 from audiolab.models.profile import EqualizerProfile
 import pytest
@@ -63,3 +63,23 @@ def test_discovered_config_path_is_remembered(tmp_path, monkeypatch):
     config.write_text("Preamp: 0 dB\n", encoding="utf-8")
     remember_config_path(config)
     assert discover_apo_config() == config
+
+def test_apply_records_status(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    config = tmp_path / "config.txt"
+    config.write_text("# user config\n", encoding="utf-8")
+    profile = EqualizerProfile("Nova profile", "arctis_nova_7")
+    apply_profile_to_config(profile, config)
+    status = get_apo_status()
+    assert status["config_path"] == config
+    assert status["config_exists"] is True
+    assert status["block_present"] is True
+    assert status["last_profile"] == "Nova profile"
+
+
+def test_get_apo_status_reports_missing_config(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setattr("audiolab.integrations.equalizer_apo.discover_apo_config", lambda: None)
+    status = get_apo_status()
+    assert status["config_path"] is None
+    assert status["block_present"] is False
