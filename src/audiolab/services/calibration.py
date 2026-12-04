@@ -14,11 +14,23 @@ class CalibrationQuestion:
 
 
 QUESTIONS = (
-    CalibrationQuestion(80, "Bass", "Does this low tone feel too weak or too strong?"),
-    CalibrationQuestion(250, "Warmth", "Does this tone sound muddy, thin, or balanced?"),
-    CalibrationQuestion(1000, "Presence", "Does this mid tone sound recessed, forward, or balanced?"),
-    CalibrationQuestion(4000, "Clarity", "Does this upper-mid tone feel harsh, dull, or balanced?"),
-    CalibrationQuestion(10000, "Treble", "Does this high tone feel too soft or too sharp?"),
+    CalibrationQuestion(60, "Sub-bass", "Kick/rumble weight: too light or too heavy?"),
+    CalibrationQuestion(120, "Bass punch", "Bass impact: thin or boomy?"),
+    CalibrationQuestion(250, "Warmth/body", "Lower mids: muddy or clean?"),
+    CalibrationQuestion(1000, "Vocals/presence", "Vocals/dialog: recessed or forward?"),
+    CalibrationQuestion(3000, "Clarity/edge", "Detail: dull or harsh?"),
+    CalibrationQuestion(6000, "Sibilance", "S/sharp sounds: soft or piercing?"),
+    CalibrationQuestion(12000, "Air/sparkle", "High detail: dark or too bright?"),
+)
+
+RATING_OPTIONS = (
+    (-3, "Much less"),
+    (-2, "Less"),
+    (-1, "Slightly less"),
+    (0, "Balanced"),
+    (1, "Slightly more"),
+    (2, "More"),
+    (3, "Much more"),
 )
 
 
@@ -43,12 +55,24 @@ def write_test_tone(path, frequency: int, gain_db: float = 0.0,
 
 
 def make_personal_profile(device_id: str, ratings: list[int]) -> EqualizerProfile:
-    """Ratings span -2 (reduce) to +2 (boost); returns a conservative starting curve."""
-    if len(ratings) != len(QUESTIONS) or any(not -2 <= int(v) <= 2 for v in ratings):
-        raise ValueError("Provide five preference ratings from -2 through +2")
-    anchors = (ratings[0], ratings[0], ratings[0], ratings[1], 0,
-               ratings[2], ratings[2], ratings[3], ratings[4], ratings[4])
-    gains = [max(-6.0, min(6.0, float(value * 1.5))) for value in anchors]
+    """Ratings span -3 (reduce) to +3 (boost); returns a conservative starting curve."""
+    if len(ratings) != len(QUESTIONS) or any(not -3 <= int(v) <= 3 for v in ratings):
+        raise ValueError(f"Provide {len(QUESTIONS)} preference ratings from -3 through +3")
+    # Map 7-question ratings to 10 graphic bands (31,62,125,250,500,1k,2k,4k,8k,16k)
+    r = [int(v) for v in ratings]
+    anchors = (
+        r[0],                 # 31
+        (r[0] + r[1]) / 2,    # 62
+        r[1],                 # 125
+        r[2],                 # 250
+        (r[2] + r[3]) / 2,    # 500
+        r[3],                 # 1k
+        (r[3] + r[4]) / 2,    # 2k
+        r[4],                 # 4k
+        (r[4] + r[5]) / 2,    # 8k
+        r[6],                 # 16k
+    )
+    gains = [max(-6.0, min(6.0, round(float(value) * 0.9, 1))) for value in anchors]
     return EqualizerProfile("Personal listening profile", device_id, gains,
                             source="guided_calibration",
-                            notes="Preference-based starting point; adjust to taste.")
+                            notes="Preference-based starting point from 7-band guided tuning; adjust to taste.")

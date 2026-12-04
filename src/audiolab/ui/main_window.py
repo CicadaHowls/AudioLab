@@ -6,13 +6,14 @@ from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QP
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
     QFrame, QGroupBox, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea, QSlider,
-    QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget, QLineEdit, QFileDialog)
+    QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget, QLineEdit, QFileDialog, QInputDialog)
 from audiolab.models.profile import EqualizerProfile, HEADPHONES, GRAPHIC_FREQUENCIES, PeakingBand
 from audiolab.services.storage import ProfileStore, config_path, load_app_settings, save_app_settings
 from audiolab.services.startup import is_startup_enabled, set_startup_enabled
 from audiolab import __version__
-from audiolab.services.calibration import QUESTIONS, make_personal_profile, write_test_tone
+from audiolab.services.calibration import QUESTIONS, RATING_OPTIONS, make_personal_profile, write_test_tone
 from audiolab.services.game_profiles import make_game_profile
+from audiolab.services.presets import list_preset_names, make_preset_profile
 from audiolab.services.game_detection import find_running_game_profile, running_process_names
 from audiolab.integrations.equalizer_apo import (
     apply_profile_to_config, diagnose_profile, discover_apo_config, discover_apo_editor, export_config, get_apo_status,
@@ -144,6 +145,11 @@ class AudioLabWindow(QMainWindow):
         self.game_status.setStyleSheet("color:#555; padding-left:2px;")
         layout.addWidget(self.game_status)
 
+        self.game_profiles_status = QLabel("")
+        self.game_profiles_status.setWordWrap(True)
+        self.game_profiles_status.setStyleSheet("color:#555; padding-left:2px;")
+        layout.addWidget(self.game_profiles_status)
+
         layout.addWidget(self.stack, 1)
 
         actions = QHBoxLayout()
@@ -204,6 +210,7 @@ class AudioLabWindow(QMainWindow):
                       if self.profile_choice.itemText(i) == selected_name), 0)
         self.profile_choice.setCurrentIndex(index)
         self.profile_choice.blockSignals(False)
+        self._refresh_game_profiles_status()
 
     def _profile_changed(self, index):
         profile = self.profile_choice.itemData(index)
@@ -561,25 +568,30 @@ class AudioLabWindow(QMainWindow):
 
     def _poll_game_profiles(self):
         if not self.auto_game_switch.isChecked():
+            self._refresh_game_profiles_status()
             return
         try:
             process_names = running_process_names()
         except (OSError, RuntimeError) as error:
             self.game_status.setText(f"Could not check running games: {error}")
+            self._refresh_game_profiles_status()
             return
         matched = find_running_game_profile(
             self.profiles, process_names, device_id=self.device.currentData())
         if matched is None:
             if self._active_game_profile is None:
                 self.game_status.setText("No saved game profile is currently running.")
+                self._refresh_game_profiles_status()
                 return
             if self._return_profile is not None:
                 self._activate_profile(self._return_profile, apply_to_apo=True)
             self._active_game_profile = None
             self._return_profile = None
             self.game_status.setText("Game closed; restored the previous profile.")
+            self._refresh_game_profiles_status()
             return
         if matched == self._active_game_profile:
+            self._refresh_game_profiles_status(active=matched)
             return
         if self._active_game_profile is None:
             if self.profile.game_executable:
@@ -591,6 +603,7 @@ class AudioLabWindow(QMainWindow):
                 self._return_profile = self.profile
         self._active_game_profile = matched
         self._activate_profile(matched, apply_to_apo=True)
+        self._refresh_game_profiles_status(active=matched)
 
     def _activate_profile(self, profile, apply_to_apo=False):
         self.profile = profile
@@ -608,10 +621,12 @@ class AudioLabWindow(QMainWindow):
             self.apo_target_pattern.setText(getattr(self.profile, "apo_device_pattern", ""))
             self._refresh_apo_devices()
         if not apply_to_apo:
+            self._refresh_game_profiles_status(active=self._active_game_profile)
             return
         config = discover_apo_config()
         if config is None:
             self.game_status.setText("Game profile selected; apply APO once to set its config path.")
+            self._refresh_game_profiles_status(active=self._active_game_profile)
             return
         try:
             backup = apply_profile_to_config(profile, config)
@@ -623,6 +638,24 @@ class AudioLabWindow(QMainWindow):
                 self.game_status.setText(f"Active game profile: {profile.name}")
         except (OSError, UnicodeError, ValueError) as error:
             self.game_status.setText(f"Could not apply {profile.name}: {error}")
+        self._refresh_game_profiles_status(active=self._active_game_profile)
+
+    def _refresh_game_profiles_status(self, active=None):
+        if not hasattr(self, "game_profiles_status"):
+            return
+        device_id = self.device.currentData()
+        games = [p for p in self.profiles if p.device_id == device_id and p.game_executable.strip()]
+        if not games:
+            self.game_profiles_status.setText("Saved game profiles for this headset: none. Create one in Personalize and add a .exe for auto-switch.")
+            return
+        active = active or self._active_game_profile
+        parts = []
+        for p in games[:6]:
+            marker = "*" if active and p.name == active.name else "-"
+            parts.append(f"{marker} {p.name} [{p.game_executable}]")
+        extra = "" if len(games) <= 6 else f" (+{len(games)-6} more)"
+        prefix = f"Active game profile: {active.name}. " if active else ""
+        self.game_profiles_status.setText(prefix + "Saved game profiles: " + "; ".join(parts) + extra)
 
     def _simple_page(self):
         page = QWidget(); layout = QVBoxLayout(page)
@@ -741,16 +774,16 @@ class AudioLabWindow(QMainWindow):
         self.ratings = []
         for question in QUESTIONS:
             row = QHBoxLayout()
-            row.addWidget(QLabel(f"{question.label}: {question.prompt}"), 2)
+            row.addWidget(QLabel(f"{question.label} ({question.frequency} Hz): {question.prompt}"), 2)
             for gain, label in ((-3.0, "-3 dB"), (0.0, "Flat"), (3.0, "+3 dB")):
                 play = QPushButton(label)
                 play.setToolTip(f"Play {question.frequency} Hz at {label}")
                 play.clicked.connect(lambda checked=False, f=question.frequency, g=gain: self.play_tone(f, g))
                 row.addWidget(play)
             choice = QComboBox()
-            for value, label in ((-2, "Much less"), (-1, "A little less"), (0, "Balanced"), (1, "A little more"), (2, "Much more")):
+            for value, label in RATING_OPTIONS:
                 choice.addItem(label, value)
-            choice.setCurrentIndex(2)
+            choice.setCurrentIndex(3)
             row.addWidget(choice, 1)
             p_layout.addLayout(row)
             self.ratings.append(choice)
@@ -758,6 +791,18 @@ class AudioLabWindow(QMainWindow):
         make.clicked.connect(self.create_personal)
         p_layout.addWidget(make)
         layout.addWidget(personal)
+
+        presets_box = QGroupBox("Preset profiles (for testing)")
+        pr_layout = QHBoxLayout(presets_box)
+        pr_layout.addWidget(QLabel("Try a preset:"))
+        self.preset_pick = QComboBox()
+        for preset_id, label in list_preset_names():
+            self.preset_pick.addItem(label, preset_id)
+        apply_preset = QPushButton("Load preset")
+        apply_preset.clicked.connect(self.apply_preset_profile)
+        pr_layout.addWidget(self.preset_pick, 1)
+        pr_layout.addWidget(apply_preset)
+        layout.addWidget(presets_box)
 
         game_box = QGroupBox("Game profile starter")
         g_layout = QVBoxLayout(game_box)
@@ -768,10 +813,15 @@ class AudioLabWindow(QMainWindow):
         self.game_goal.addItem("Cinematic immersion", "cinematic")
         self.game_goal.addItem("Competitive footsteps / detail", "competitive")
         self.game_goal.addItem("Balanced", "balanced")
+        exe_row = QHBoxLayout()
         self.game_executable = QLineEdit(); self.game_executable.setPlaceholderText("Optional .exe for auto-switch, e.g. Cyberpunk2077.exe")
+        pick_exe = QPushButton("Pick running process")
+        pick_exe.clicked.connect(self._pick_game_executable)
+        exe_row.addWidget(self.game_executable, 1)
+        exe_row.addWidget(pick_exe)
         g_layout.addWidget(self.game_name)
         g_layout.addWidget(self.game_goal)
-        g_layout.addWidget(self.game_executable)
+        g_layout.addLayout(exe_row)
         game = QPushButton("Create game profile")
         game.clicked.connect(self.create_game_profile)
         g_layout.addWidget(game)
@@ -813,8 +863,19 @@ class AudioLabWindow(QMainWindow):
         self.profile = make_personal_profile(self.device.currentData(), [c.currentData() for c in self.ratings])
         self._reload_band_rows()
         for slider, gain in zip(self.sliders, self.profile.graphic_gains): slider.setValue(round(gain))
+        self._sync_slider_labels()
         self.stack.setCurrentIndex(0)
         self._schedule_auto_apply("Personal profile created")
+
+    def apply_preset_profile(self):
+        preset_id = self.preset_pick.currentData()
+        base = self.profile if self.profile and self.profile.source != "game_template" else None
+        self.profile = make_preset_profile(self.device.currentData(), preset_id, base_profile=base)
+        self._reload_band_rows()
+        for slider, gain in zip(self.sliders, self.profile.graphic_gains): slider.setValue(round(gain))
+        self._sync_slider_labels()
+        self.stack.setCurrentIndex(0)
+        self._schedule_auto_apply(f"Preset loaded: {self.profile.name}")
 
     def create_game_profile(self):
         name = self.game_name.text().strip() or "My game"
@@ -827,8 +888,25 @@ class AudioLabWindow(QMainWindow):
             self.game_executable.text().strip(), base_profile)
         self._reload_band_rows()
         for slider, gain in zip(self.sliders, self.profile.graphic_gains): slider.setValue(round(gain))
+        self._sync_slider_labels()
         self.stack.setCurrentIndex(0)
         self._schedule_auto_apply("Game profile created")
+
+    def _pick_game_executable(self):
+        try:
+            names = sorted(running_process_names())
+        except Exception as error:
+            QMessageBox.warning(self, "Could not list processes", str(error))
+            return
+        if not names:
+            QMessageBox.information(self, "No processes found", "No running processes were detected.")
+            return
+        common = {"svchost.exe","explorer.exe","dwm.exe","conhost.exe","runtimebroker.exe","searchhost.exe","taskhostw.exe","ctfmon.exe","sihost.exe"}
+        filtered = [n for n in names if n.casefold() not in common]
+        shown = filtered or names
+        item, ok = QInputDialog.getItem(self, "Pick running process", "Select game executable:", shown, 0, False)
+        if ok and item:
+            self.game_executable.setText(item)
 
     def export_apo(self):
         path, _ = QFileDialog.getSaveFileName(self, "Export Equalizer APO config", "audiolab.txt", "Text files (*.txt)")
