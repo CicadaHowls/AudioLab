@@ -50,7 +50,14 @@ The packaging script bundles `audiolab_capture_diag.exe` and `audiolab_wasapi_di
 
 Output: `dist\AudioLab\AudioLab.exe`.
 
-The shortcut launches the local `.venv` with `-m audiolab` and uses `assets\audiolab.ico`.
+The packaged build supports two headless checks (reports are JSON files, since the windowed exe has no console):
+
+```powershell
+.\dist\AudioLab\AudioLab.exe --self-check=.\dist\AudioLab\self-check.json
+.\dist\AudioLab\AudioLab.exe --measure=.\dist\AudioLab\measure.json
+```
+
+`--self-check` reports the discovered APO config, stale measurement state, and bundled native helper paths. `--measure` runs the full tone/loopback PASS/FAIL measurement using the bundled helpers, appends to measurement history, and restores your saved profile afterwards. The shortcut launches `dist\AudioLab\AudioLab.exe` when it exists, otherwise the local `.venv`, and uses `assets\audiolab.ico`.
 
 ## Verify that equalization is actually working
 
