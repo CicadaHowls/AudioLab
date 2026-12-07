@@ -67,7 +67,7 @@ class AudioLabWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("AudioLab Equalizer")
-        self.resize(900, 650)
+        self._fit_to_screen()
         self.store = ProfileStore()
         self.profiles = self.store.load()
         self.settings = load_app_settings()
@@ -232,7 +232,13 @@ class AudioLabWindow(QMainWindow):
         actions.addStretch(1)
         actions.addWidget(about)
         layout.addLayout(actions)
-        self.setCentralWidget(root)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setWidget(root)
+        self.setCentralWidget(scroll)
         self.apo_apply_timer = QTimer(self)
         self.apo_apply_timer.setSingleShot(True)
         self.apo_apply_timer.setInterval(500)
@@ -338,6 +344,18 @@ class AudioLabWindow(QMainWindow):
         # Keep the branded window icon; status is visible in the status bar and tray tooltip.
         app_icon = self._app_icon_path()
         self.setWindowIcon(QIcon(str(app_icon)) if app_icon else icon)
+
+    def _fit_to_screen(self):
+        """Size the window to the available screen; the scroll area handles overflow."""
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            self.resize(900, 650)
+            return
+        available = screen.availableGeometry()
+        width = max(480, min(900, available.width() - 60))
+        height = max(360, min(650, available.height() - 60))
+        self.resize(width, height)
+        self.setMinimumSize(min(560, width), min(420, height))
 
     def _app_icon_path(self) -> Path | None:
         candidates = []
