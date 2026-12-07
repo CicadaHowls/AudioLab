@@ -1,4 +1,4 @@
-param(
+﻿param(
   [switch]$Clean
 )
 $ErrorActionPreference = "Stop"
@@ -21,7 +21,8 @@ $running = Get-Process -Name "AudioLab" -ErrorAction SilentlyContinue | Where-Ob
   $_.Path -and $_.Path.StartsWith((Join-Path $repo "dist"), [StringComparison]::OrdinalIgnoreCase)
 }
 if ($running) {
-  throw "Close the packaged AudioLab before rebuilding so its files are not locked.`nRunning: $($running | ForEach-Object { $_.Id } -join ', ')"
+  $ids = ($running | ForEach-Object { $_.Id }) -join ', '
+  throw "Close the packaged AudioLab before rebuilding so its files are not locked.`nRunning: $ids"
 }
 
 if ($Clean) {
