@@ -2,6 +2,7 @@ import pytest
 from audiolab.models.profile import EqualizerProfile
 from audiolab.services import apo_verify
 from audiolab.services.apo_verify import (
+    detect_stale_measurement,
     find_capture_diag,
     find_playback_diag,
     make_measurement_profile,
@@ -69,3 +70,45 @@ def test_resolve_measurement_endpoint_uses_default_for_all(monkeypatch):
     monkeypatch.setattr(apo_verify, "list_windows_playback_devices", lambda: [])
     profile = EqualizerProfile("test", "arctis_nova_7", apo_device_pattern="all")
     assert resolve_measurement_endpoint(profile) == ("", "Windows default output")
+
+
+def test_find_capture_diag_prefers_frozen_bundle(tmp_path, monkeypatch):
+    bundled = tmp_path / "native" / "audiolab_capture_diag.exe"
+    bundled.parent.mkdir(parents=True)
+    bundled.write_bytes(b"stub")
+    monkeypatch.delenv("AUDIOLAB_CAPTURE_DIAG", raising=False)
+    monkeypatch.setattr(apo_verify.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(apo_verify.sys, "_MEIPASS", str(tmp_path), raising=False)
+    assert find_capture_diag() == bundled
+
+
+def _write_managed(tmp_path, profile_name):
+    config = tmp_path / "config.txt"
+    config.write_text("", encoding="utf-8")
+    managed = tmp_path / "AudioLab" / "audiolab-managed.txt"
+    managed.parent.mkdir(parents=True)
+    managed.write_text(
+        "# --- AudioLab managed EQ: START ---\n"
+        "Device: Arctis Nova 7\n"
+        f"# AudioLab profile: {profile_name}\n"
+        "# --- AudioLab managed EQ: END ---\n",
+        encoding="utf-8",
+    )
+    return config
+
+
+def test_detect_stale_measurement_flags_leftover_test_profile(tmp_path):
+    config = _write_managed(tmp_path, "Personal listening profile [APO QUIET]")
+    assert detect_stale_measurement(config) == "Personal listening profile [APO QUIET]"
+
+
+def test_detect_stale_measurement_ignores_normal_profile(tmp_path):
+    config = _write_managed(tmp_path, "Personal listening profile")
+    assert detect_stale_measurement(config) is None
+
+
+def test_detect_stale_measurement_handles_missing_managed_file(tmp_path):
+    config = tmp_path / "config.txt"
+    config.write_text("", encoding="utf-8")
+    assert detect_stale_measurement(config) is None
+    assert detect_stale_measurement(None) is None

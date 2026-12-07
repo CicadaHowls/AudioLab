@@ -25,10 +25,18 @@ from audiolab.services.native_bridge import (
     export_profile_for_native, native_bridge_enabled, native_config_path, set_native_bridge_enabled,
 )
 from audiolab.services.apo_verify import (
+    detect_stale_measurement,
     find_capture_diag,
     find_playback_diag,
     resolve_measurement_endpoint,
     verify_apo_effect,
+)
+from audiolab.services.eq_import import EqImportError, profile_from_file
+from audiolab.services.measurement_history import (
+    append_measurement,
+    history_path,
+    latest_for_endpoint,
+    load_history,
 )
 from audiolab.ui.response_graph import ResponseGraph
 
@@ -78,6 +86,7 @@ class AudioLabWindow(QMainWindow):
         self._ab_test_timer.timeout.connect(self._ab_test_tick)
         self._measure_worker = None
         self._measure_dialog = None
+        self._measurement_history = load_history()
         self.device = QComboBox()
         for headset in HEADPHONES:
             self.device.addItem(headset.name, headset.id)
@@ -134,13 +143,17 @@ class AudioLabWindow(QMainWindow):
         self.measure_btn = QPushButton("Measure APO effect")
         self.measure_btn.setToolTip("Play a test tone and measure whether Equalizer APO changes it. Shows PASS/FAIL.")
         self.measure_btn.clicked.connect(self._measure_apo_effect)
+        self.history_btn = QPushButton("Measurement history")
+        self.history_btn.setToolTip("Show saved measurement results for this PC.")
+        self.history_btn.clicked.connect(self._show_measurement_history)
         refresh_status = QPushButton("Refresh status")
         refresh_status.clicked.connect(lambda: self._refresh_apo_status())
         open_config = QPushButton("Open APO config")
         open_config.clicked.connect(self._open_apo_config)
         open_editor = QPushButton("Open APO Editor")
         open_editor.clicked.connect(self._open_apo_editor)
-        for w in (apply_apo, check, self.ab_test_btn, self.measure_btn, refresh_status, open_config, open_editor):
+        for w in (apply_apo, check, self.ab_test_btn, self.measure_btn, self.history_btn,
+                  refresh_status, open_config, open_editor):
             status_actions.addWidget(w)
         status_actions.addStretch(1)
         status_layout.addLayout(status_actions)
@@ -232,7 +245,12 @@ class AudioLabWindow(QMainWindow):
         if self.auto_game_switch.isChecked():
             self.game_timer.start()
             self.game_status.setText("Watching for saved game profiles...")
+        self.status_timer = QTimer(self)
+        self.status_timer.setInterval(5000)
+        self.status_timer.timeout.connect(self._refresh_apo_status)
+        self.status_timer.start()
         self._refresh_apo_status()
+        QTimer.singleShot(1200, self._check_stale_measurement)
 
     def _current_profile(self):
         device_id = self.device.currentData() if hasattr(self, "device") else HEADPHONES[0].id
@@ -243,6 +261,8 @@ class AudioLabWindow(QMainWindow):
         self._active_game_profile = None
         self.profile = self._current_profile()
         self._refresh_profile_choices(self.profile.name)
+        if hasattr(self, "preset_pick"):
+            self._refresh_preset_choices()
         for slider, gain in zip(self.sliders, self.profile.graphic_gains):
             slider.setValue(round(gain))
         if hasattr(self, "band_form"):
@@ -263,6 +283,18 @@ class AudioLabWindow(QMainWindow):
         self.profile_choice.setCurrentIndex(index)
         self.profile_choice.blockSignals(False)
         self._refresh_game_profiles_status()
+
+    def _refresh_preset_choices(self, selected: str | None = None):
+        if not hasattr(self, "preset_pick"):
+            return
+        previous = selected or self.preset_pick.currentData()
+        self.preset_pick.blockSignals(True)
+        self.preset_pick.clear()
+        for preset_id, label in list_preset_names(self.device.currentData()):
+            self.preset_pick.addItem(label, preset_id)
+        index = self.preset_pick.findData(previous)
+        self.preset_pick.setCurrentIndex(index if index >= 0 else 0)
+        self.preset_pick.blockSignals(False)
 
     def _profile_changed(self, index):
         profile = self.profile_choice.itemData(index)
@@ -308,10 +340,16 @@ class AudioLabWindow(QMainWindow):
         self.setWindowIcon(QIcon(str(app_icon)) if app_icon else icon)
 
     def _app_icon_path(self) -> Path | None:
-        candidates = [
+        candidates = []
+        bundle_root = getattr(sys, "_MEIPASS", "")
+        if getattr(sys, "frozen", False) and bundle_root:
+            candidates.append(Path(bundle_root) / "assets" / "audiolab.ico")
+        candidates.extend([
             Path(__file__).resolve().parents[3] / "assets" / "audiolab.ico",
             Path.cwd() / "assets" / "audiolab.ico",
-        ]
+        ])
+        if getattr(sys, "frozen", False):
+            candidates.append(Path(sys.executable).resolve().parent / "assets" / "audiolab.ico")
         for candidate in candidates:
             if candidate.exists():
                 return candidate
@@ -400,6 +438,12 @@ class AudioLabWindow(QMainWindow):
         lines.append("3. Click 'Measure APO effect' for a measured PASS/FAIL (recommended), or 'A/B test sound (obvious)' to listen.")
         lines.append("4. During A/B, you should hear a very obvious change. Click again to restore.")
         lines.append("5. If no change, confirm target matches the actual output device and no other app (GG/Sonar/Dolby/etc.) is overriding that endpoint.")
+        stale = detect_stale_measurement(diag["status"].get("config_path"))
+        if stale:
+            diag["ok"] = False
+            lines.append("")
+            lines.append(f"[CHECK] Leftover measurement profile is still applied: {stale}")
+            lines.append("        Click Apply to Equalizer APO to restore your saved profile.")
         msg = QMessageBox(self)
         msg.setWindowTitle("AudioLab diagnostics")
         msg.setIcon(QMessageBox.Information if diag["ok"] else QMessageBox.Warning)
@@ -539,7 +583,29 @@ class AudioLabWindow(QMainWindow):
 
     def _measurement_finished(self, result):
         self._close_measure_dialog()
-        QMessageBox.information(self, "APO measurement result", result.summary())
+        try:
+            self._measurement_history = append_measurement(result)
+        except OSError as error:
+            note = f"\n\n(Result could not be saved: {error})"
+        else:
+            note = "\n\nSaved to measurement history."
+        self._refresh_apo_status()
+        QMessageBox.information(self, "APO measurement result", result.summary() + note)
+
+    def _show_measurement_history(self):
+        if not self._measurement_history:
+            QMessageBox.information(
+                self, "Measurement history",
+                "No saved measurements yet. Click Measure APO effect to create one.")
+            return
+        lines = [record.short_line() for record in self._measurement_history[:50]]
+        msg = QMessageBox(self)
+        msg.setWindowTitle("Measurement history")
+        msg.setIcon(QMessageBox.Information)
+        msg.setText(f"{len(self._measurement_history)} saved measurement(s), newest first.")
+        msg.setInformativeText(f"Stored in {history_path()}")
+        msg.setDetailedText("\n".join(lines))
+        msg.exec()
 
     def _measurement_failed(self, message):
         self._close_measure_dialog()
@@ -557,6 +623,55 @@ class AudioLabWindow(QMainWindow):
         if self._measure_dialog is not None:
             self._measure_dialog.close()
             self._measure_dialog = None
+
+    def _check_stale_measurement(self):
+        """Offer to restore a profile left behind by an interrupted measurement."""
+        if self._ab_test_active or (self._measure_worker is not None and self._measure_worker.isRunning()):
+            return
+        config = discover_apo_config()
+        if config is None:
+            return
+        stale = detect_stale_measurement(config)
+        if not stale:
+            return
+        target_name = str(self.settings.get("apo_last_applied_profile") or "").strip()
+        candidates = [p for p in self.profiles if p.name == target_name] if target_name else []
+        target = next((p for p in candidates if p.device_id == self.profile.device_id), None)
+        target = target or (candidates[0] if candidates else self.profile)
+        answer = QMessageBox.question(
+            self,
+            "Leftover measurement profile",
+            f"Equalizer APO is still using the test profile from an interrupted measurement:\n"
+            f"  {stale}\n\n"
+            f"Restore '{target.name}' now?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if answer != QMessageBox.Yes:
+            self._set_status_indicator(
+                "warn",
+                f"APO is still using the measurement test profile '{stale}'. "
+                "Click Apply to Equalizer APO to restore your profile.",
+            )
+            return
+        try:
+            apply_profile_to_config(target, config)
+            remember_config_path(config)
+        except Exception as error:
+            QMessageBox.warning(
+                self, "Could not restore profile",
+                f"AudioLab could not restore '{target.name}': {error}\n\n"
+                "Click Apply to Equalizer APO to try again.",
+            )
+            return
+        if target.device_id == self.profile.device_id:
+            self.profile = target
+            self._refresh_profile_choices(target.name)
+            for slider, gain in zip(self.sliders, target.graphic_gains):
+                slider.setValue(round(gain))
+            self._sync_slider_labels()
+            self._reload_band_rows()
+        self._refresh_apo_status(f"Restored leftover measurement profile to {target.name}")
 
     def _open_sound_settings(self):
         QDesktopServices.openUrl(QUrl("ms-settings:sound"))
@@ -670,6 +785,14 @@ class AudioLabWindow(QMainWindow):
                          " - set the target as default to hear the EQ everywhere")
                 if level == "ready":
                     level = "warn"
+            latest = latest_for_endpoint(self._measurement_history, endpoint)
+            if latest:
+                text += f" | last measured: {latest.verdict()} {latest.difference_db:+.1f} dB"
+        stale = detect_stale_measurement(config)
+        if stale:
+            text += f" | warning: measurement test profile still applied ({stale})"
+            if level == "ready":
+                level = "warn"
         if status["last_profile"] and status["last_applied_at"]:
             extra = f"{status['last_profile']} @ {status['last_applied_at']}"
             if status.get("last_apply_status"):
@@ -1010,16 +1133,19 @@ class AudioLabWindow(QMainWindow):
         p_layout.addWidget(make)
         layout.addWidget(personal)
 
-        presets_box = QGroupBox("Preset profiles (for testing)")
+        presets_box = QGroupBox("Preset profiles (starter curves)")
         pr_layout = QHBoxLayout(presets_box)
         pr_layout.addWidget(QLabel("Try a preset:"))
         self.preset_pick = QComboBox()
-        for preset_id, label in list_preset_names():
-            self.preset_pick.addItem(label, preset_id)
+        self._refresh_preset_choices()
         apply_preset = QPushButton("Load preset")
         apply_preset.clicked.connect(self.apply_preset_profile)
+        import_preset = QPushButton("Import AutoEQ...")
+        import_preset.setToolTip("Import an AutoEQ GraphicEQ.txt or ParametricEQ.txt file for your headset.")
+        import_preset.clicked.connect(self.import_eq_file)
         pr_layout.addWidget(self.preset_pick, 1)
         pr_layout.addWidget(apply_preset)
+        pr_layout.addWidget(import_preset)
         layout.addWidget(presets_box)
 
         game_box = QGroupBox("Game profile starter")
@@ -1108,6 +1234,31 @@ class AudioLabWindow(QMainWindow):
         self._sync_slider_labels()
         self.stack.setCurrentIndex(0)
         self._schedule_auto_apply(f"Preset loaded: {self.profile.name}")
+
+    def import_eq_file(self):
+        selected, _ = QFileDialog.getOpenFileName(
+            self, "Import AutoEQ / Equalizer APO preset", "",
+            "EQ text files (*.txt *.csv);;All files (*)")
+        if not selected:
+            return
+        base = self.profile if self.profile and self.profile.source != "game_template" else None
+        try:
+            profile = profile_from_file(Path(selected), self.device.currentData(),
+                                        base_profile=base)
+        except EqImportError as error:
+            QMessageBox.warning(self, "Could not import EQ", str(error))
+            return
+        self.profile = profile
+        self._reload_band_rows()
+        for slider, gain in zip(self.sliders, profile.graphic_gains):
+            slider.setValue(round(gain))
+        self._sync_slider_labels()
+        self.stack.setCurrentIndex(0)
+        self._schedule_auto_apply(f"Imported EQ: {profile.name}")
+        QMessageBox.information(
+            self, "EQ imported",
+            f"Loaded '{profile.name}'.\n\n{profile.notes}\n\n"
+            "Review the curve, then click Save profile to keep it.")
 
     def create_game_profile(self):
         name = self.game_name.text().strip() or "My game"

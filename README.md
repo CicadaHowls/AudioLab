@@ -31,11 +31,22 @@ To create a desktop shortcut you can pin to the taskbar:
 .\scripts\create_taskbar_shortcut.ps1
 ```
 
+The script uses `dist\AudioLab\AudioLab.exe` when it exists and falls back to the `.venv`. Override with `-Target packaged` or `-Target dev`.
+
 To build a standalone Windows folder app (requires dev deps + PyInstaller installed by script):
 
 ```powershell
 .\packaging\build_windows.ps1
 ```
+
+Build the native measurement helpers first so the packaged app can verify APO:
+
+```powershell
+.\native\scripts\configure-dev.ps1
+.\native\scripts\build-dev.ps1
+```
+
+The packaging script bundles `audiolab_capture_diag.exe` and `audiolab_wasapi_diag.exe` into `dist\AudioLab\_internal\native`, so **Measure APO effect** works from the packaged app.
 
 Output: `dist\AudioLab\AudioLab.exe`.
 
@@ -49,6 +60,8 @@ Equalizer APO only processes the output device it is enabled on. If Windows is p
 2. In Windows **Settings > System > Sound**, set that same device as the default output. The **Windows sound settings** button in AudioLab opens this page.
 3. Click **Measure APO effect** in AudioLab. It plays a short 1 kHz tone on the target endpoint, captures that endpoint's loopback twice (quiet vs. loud EQ), and reports PASS/FAIL with the measured dB difference.
 
+Results are saved to `%APPDATA%\AudioLab\measurements.json`; use **Measurement history** to review them. The status line shows the latest PASS/FAIL for the current output endpoint and refreshes automatically when devices change. If a measurement was interrupted and Equalizer APO is still using the quiet/loud test profile, AudioLab warns on startup and offers to restore the saved profile.
+
 The measurement uses two small native helpers. Build them once with Visual Studio Build Tools + CMake:
 
 ```powershell
@@ -57,6 +70,18 @@ The measurement uses two small native helpers. Build them once with Visual Studi
 ```
 
 Expected output: `build\native\audiolab_capture_diag.exe` and `build\native\audiolab_wasapi_diag.exe`.
+
+## Presets and AutoEQ import
+
+The **Personalize** page includes starter presets (Flat, Bass Boost, Music, Movie, FPS, RPG, and an Arctis Nova 7 AutoEQ fixed-band correction measured by Rtings). The Arctis preset appears only for that headset.
+
+**Import AutoEQ...** accepts AutoEQ `GraphicEQ.txt` and `ParametricEQ.txt` files plus equivalent Equalizer APO text:
+
+- `GraphicEQ` curves are interpolated onto AudioLab's ten bands (most faithful).
+- Peaking (`PK`) filters import directly. Low/high shelf filters are approximated as wide peaking filters because the portable profile format stores peaking bands only; the import notes say so.
+- If a file has no `Preamp` line, AudioLab adds negative headroom equal to the largest boost.
+
+Imported profiles keep the current APO device target, can be edited, and are written through the same review/apply workflow as other profiles. Save the profile to keep it.
 
 ## Native system-wide plan
 
@@ -70,7 +95,7 @@ The shipped v1 target is a self-contained Windows system-wide EQ with no Equaliz
 
 ## Current milestone
 
-AudioLab provides the UI, EQ model, local profile persistence, profile recommendations, guided personalization wizard, DSP chain, and Equalizer APO export/application. Advanced EQ shows the combined frequency-response curve for the selected profile. The Apply action looks for the APO main `config.txt` automatically, remembers a path selected manually, creates a backup, changes only the AudioLab-marked section, and scopes the EQ to the selected headset's APO device-name pattern. The **Measure APO effect** action proves the bridge end-to-end by comparing measured loopback levels on the target endpoint; it also documents which endpoint was tested. Optional game switching matches saved profile executable names against running Windows processes and updates the APO config when a match starts; it restores the previous profile after the game closes. This matches process names only and does not analyze live game audio. AudioLab's own DSP engine is not yet inserted into the system audio path.
+AudioLab provides the UI, EQ model, local profile persistence, profile recommendations, guided personalization wizard, DSP chain, and Equalizer APO export/application. Advanced EQ shows the combined frequency-response curve for the selected profile. The Apply action looks for the APO main `config.txt` automatically, remembers a path selected manually, creates a backup, changes only the AudioLab-marked section, and scopes the EQ to the selected headset's APO device-name pattern. Presets include headset-specific AutoEQ starting curves, and AutoEQ GraphicEQ/ParametricEQ text files can be imported. The **Measure APO effect** action proves the bridge end-to-end by comparing measured loopback levels on the target endpoint, saves a measurement history, and detects leftover test profiles after an interrupted run. Optional game switching matches saved profile executable names against running Windows processes and updates the APO config when a match starts; it restores the previous profile after the game closes. This matches process names only and does not analyze live game audio. AudioLab's own DSP engine is not yet inserted into the system audio path.
 
 Settings live in `%APPDATA%\AudioLab\profiles.json` on Windows. Profiles are kept separate by headset and can be edited or saved as new profiles.
 

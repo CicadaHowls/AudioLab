@@ -17,7 +17,9 @@ from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
+import sys
 import tempfile
 import time
 import wave
@@ -27,6 +29,7 @@ import numpy as np
 from audiolab.integrations.equalizer_apo import (
     apply_profile_to_config,
     list_windows_playback_devices,
+    managed_include_path,
     remember_config_path,
     resolve_device_pattern,
 )
@@ -51,6 +54,8 @@ class VerificationResult:
     capture_exe: Path
     tone_hz: float
     endpoint_label: str = "Windows default output"
+    endpoint_id: str = ""
+    profile_name: str = ""
 
     def summary(self) -> str:
         measured = (
@@ -79,11 +84,16 @@ class VerificationResult:
 
 
 def find_diag_executable(name: str, env_name: str) -> Path | None:
-    """Find a native helper built by native/scripts/build-dev.ps1."""
+    """Find a native helper next to the app or in the repo build output."""
     candidates: list[Path] = []
     configured = os.environ.get(env_name, "").strip()
     if configured:
         candidates.append(Path(configured))
+    if getattr(sys, "frozen", False):
+        bundle_root = getattr(sys, "_MEIPASS", "")
+        if bundle_root:
+            candidates.append(Path(bundle_root) / "native" / f"{name}.exe")
+        candidates.append(Path(sys.executable).resolve().parent / "native" / f"{name}.exe")
     repo = Path(__file__).resolve().parents[3]
     candidates.extend([
         repo / "build" / "native" / f"{name}.exe",
@@ -99,6 +109,30 @@ def find_capture_diag() -> Path | None:
 
 def find_playback_diag() -> Path | None:
     return find_diag_executable("audiolab_wasapi_diag", "AUDIOLAB_PLAYBACK_DIAG")
+
+
+_MEASUREMENT_SUFFIXES = ("[APO QUIET]", "[APO LOUD]")
+_PROFILE_HEADER_RE = re.compile(r"^#\s*AudioLab profile:\s*(.+)$", re.MULTILINE)
+
+
+def detect_stale_measurement(config_path: Path | None) -> str | None:
+    """Return the leftover measurement profile name, if the managed file has one.
+
+    A crash or forced close during measurement can leave the quiet/loud test
+    profile in Equalizer APO. The managed file's profile header records it.
+    """
+    if config_path is None:
+        return None
+    managed = managed_include_path(Path(config_path))
+    try:
+        text = managed.read_text(encoding="utf-8-sig")
+    except OSError:
+        return None
+    match = _PROFILE_HEADER_RE.search(text)
+    if not match:
+        return None
+    name = match.group(1).strip()
+    return name if name.endswith(_MEASUREMENT_SUFFIXES) else None
 
 
 def resolve_measurement_endpoint(profile: EqualizerProfile) -> tuple[str | None, str]:
@@ -306,6 +340,8 @@ def verify_apo_effect(profile: EqualizerProfile, config_path: Path, progress=Non
                 capture_exe=capture_exe,
                 tone_hz=TONE_HZ,
                 endpoint_label=endpoint_label,
+                endpoint_id=endpoint,
+                profile_name=profile.name,
             )
         finally:
             if progress:

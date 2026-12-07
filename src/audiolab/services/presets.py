@@ -70,11 +70,20 @@ PRESETS = {
         "preamp_db": -1.0,
         "notes": "Warm immersion with mild clarity lift.",
     },
+    "arctis_nova_7_autoeq": {
+        "label": "Arctis Nova 7 - AutoEQ (Rtings)",
+        "gains": [-3.8, -1.6, -7.2, 2.5, 1.8, -0.5, 0, 3.9, -4.9, 5.3],
+        "preamp_db": -5.2,
+        "notes": "AutoEQ fixed-band correction measured by Rtings (B&K 5128). "
+                 "Source: jaakkopasanen/AutoEq (MIT). Import the matching GraphicEQ.txt for finer detail.",
+        "device": "arctis_nova_7",
+    },
 }
 
 
-def list_preset_names() -> list[tuple[str, str]]:
-    return [(k, v["label"]) for k, v in PRESETS.items()]
+def list_preset_names(device_id: str | None = None) -> list[tuple[str, str]]:
+    return [(key, value["label"]) for key, value in PRESETS.items()
+            if device_id is None or not value.get("device") or value.get("device") == device_id]
 
 
 def make_preset_profile(device_id: str, preset_id: str, base_profile: EqualizerProfile | None = None) -> EqualizerProfile:
@@ -87,4 +96,5 @@ def make_preset_profile(device_id: str, preset_id: str, base_profile: EqualizerP
     return EqualizerProfile(
         preset["label"], device_id, gains, parametric_bands=parametric_bands,
         preamp_db=preamp_db, source="preset", notes=preset["notes"],
+        apo_device_pattern=base_profile.apo_device_pattern if base_profile else "",
     )
