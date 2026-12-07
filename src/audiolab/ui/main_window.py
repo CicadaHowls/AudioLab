@@ -380,7 +380,9 @@ class AudioLabWindow(QMainWindow):
             f"AudioLab {__version__}\n\n"
             f"APO config: {cfg}\n"
             f"Managed include: {managed}\n\n"
-            "Equalizer APO bridge is active for personal-use mode. Custom native APO/engine is the long-term path."
+            "Equalizer APO bridge is active for personal-use mode. Custom native APO/engine is the long-term path.\n\n"
+            "Use 'Measure APO effect' to prove the bridge is working: it plays a 1 kHz tone, "
+            "captures the target endpoint's loopback, and compares quiet vs. loud EQ."
         )
 
     def _show_diagnostics(self):
@@ -395,8 +397,8 @@ class AudioLabWindow(QMainWindow):
         lines.append("How to verify audio is affected:")
         lines.append("1. Click Apply to Equalizer APO (or enable Auto-apply).")
         lines.append("2. In Equalizer APO Configurator, confirm your output device is checked/enabled.")
-        lines.append("3. Click 'A/B test sound (obvious)' in AudioLab, or manually set 1 kHz to +6 dB and apply.")
-        lines.append("4. While the test tone plays, you should hear a very obvious change. Click again to restore.")
+        lines.append("3. Click 'Measure APO effect' for a measured PASS/FAIL (recommended), or 'A/B test sound (obvious)' to listen.")
+        lines.append("4. During A/B, you should hear a very obvious change. Click again to restore.")
         lines.append("5. If no change, confirm target matches the actual output device and no other app (GG/Sonar/Dolby/etc.) is overriding that endpoint.")
         msg = QMessageBox(self)
         msg.setWindowTitle("AudioLab diagnostics")
