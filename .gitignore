@@ -11,3 +11,4 @@ outputs/
 work/
 build/
 AudioLab.spec
+.pytest_tmp*/
