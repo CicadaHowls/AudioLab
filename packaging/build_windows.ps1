@@ -17,6 +17,13 @@ foreach ($name in $nativeNames) {
   $nativeBins += $bin
 }
 
+$running = Get-Process -Name "AudioLab" -ErrorAction SilentlyContinue | Where-Object {
+  $_.Path -and $_.Path.StartsWith((Join-Path $repo "dist"), [StringComparison]::OrdinalIgnoreCase)
+}
+if ($running) {
+  throw "Close the packaged AudioLab before rebuilding so its files are not locked.`nRunning: $($running | ForEach-Object { $_.Id } -join ', ')"
+}
+
 if ($Clean) {
   Remove-Item -Recurse -Force (Join-Path $repo "build\pyinstaller") -ErrorAction SilentlyContinue
   Remove-Item -Recurse -Force (Join-Path $repo "dist\AudioLab") -ErrorAction SilentlyContinue
@@ -37,6 +44,7 @@ foreach ($bin in $nativeBins) {
 $pyInstallerArgs += (Join-Path $repo "src\audiolab\__main__.py")
 if (Test-Path $icon) { $pyInstallerArgs += @("--icon", $icon) }
 & $py @pyInstallerArgs | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCODE. See the output above." }
 
 $bundleCandidates = @(
   (Join-Path $repo "dist\AudioLab\_internal\native"),
