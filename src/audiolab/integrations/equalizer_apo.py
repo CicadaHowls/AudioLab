@@ -383,7 +383,8 @@ def apply_profile_to_config(profile: EqualizerProfile, config_path: Path) -> Pat
     if include_changed:
         _atomic_write_text(include_path, block + "\n", encoding="utf-8", newline="")
 
-    if config_changed:
+    # Touch config when include changes too; some APO setups reload more reliably on config.txt changes.
+    if config_changed or include_changed:
         _atomic_write_text(config_path, ("\ufeff" + updated) if has_bom else updated, encoding="utf-8", newline="")
 
     record_apply(config_path, profile, backup_path if backup_path.exists() else None, status="applied")

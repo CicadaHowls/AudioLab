@@ -43,9 +43,10 @@ class AudioLabWindow(QMainWindow):
         self.player.setAudioOutput(self.audio_output)
         self._ab_test_active = False
         self._ab_test_restore_profile = None
+        self._ab_test_ticks = 0
         self._ab_test_timer = QTimer(self)
         self._ab_test_timer.setSingleShot(True)
-        self._ab_test_timer.timeout.connect(self._stop_ab_test)
+        self._ab_test_timer.timeout.connect(self._ab_test_tick)
         self.device = QComboBox()
         for headset in HEADPHONES:
             self.device.addItem(headset.name, headset.id)
@@ -380,6 +381,7 @@ class AudioLabWindow(QMainWindow):
             return
         self._ab_test_restore_profile = deepcopy(self.profile)
         self._ab_test_state = "normal"
+        self._ab_test_ticks = 0
         self._ab_test_active = True
         self.ab_test_btn.setText("Stop A/B test (restore)")
         self.ab_test_label.setText("A/B TEST ACTIVE: alternating QUIET and LOUD 1kHz EQ every 3s. Listen for a clear volume/tone change.")
@@ -416,10 +418,16 @@ class AudioLabWindow(QMainWindow):
             self._stop_ab_test()
             return
         state = "LOUD (+12 dB @ 1 kHz)" if obvious else "QUIET (-12 dB @ 1 kHz)"
-        self.ab_test_label.setText(f"A/B TEST ACTIVE: {state}. Alternating every 3s. Click Stop to restore.")
+        self._ab_test_ticks += 1
+        self.ab_test_label.setText(f"A/B TEST ACTIVE: {state}. Alternating every 4s. Click Stop to restore.")
         self._refresh_apo_status(f"A/B test: {'loud' if obvious else 'quiet'}")
-        self.play_tone(1000, 0.0, seconds=5.0)
-        self._ab_test_timer.start(3000)
+        # Brief delay before tone gives APO time to reload the updated config.
+        QTimer.singleShot(350, lambda o=obvious: self._ab_test_active and self._ab_test_state == ("obvious" if o else "normal") and self.play_tone(1000, 0.0, seconds=5.0))
+        if self._ab_test_ticks >= 8:
+            self.ab_test_label.setText(f"A/B TEST ACTIVE: {state}. Finishing and restoring...")
+            QTimer.singleShot(3500, self._stop_ab_test)
+            return
+        self._ab_test_timer.start(4000)
 
     def _stop_ab_test(self):
         self._ab_test_timer.stop()
