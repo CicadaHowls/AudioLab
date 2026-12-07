@@ -1,3 +1,4 @@
+import json
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -87,6 +88,7 @@ class AudioLabWindow(QMainWindow):
         self._measure_worker = None
         self._measure_dialog = None
         self._measurement_history = load_history()
+        self._bypass_restore_profile = None
         self.device = QComboBox()
         for headset in HEADPHONES:
             self.device.addItem(headset.name, headset.id)
@@ -122,7 +124,20 @@ class AudioLabWindow(QMainWindow):
         setup_layout = QFormLayout(setup)
         self.device.setToolTip("Which headset/profile family you are editing.")
         setup_layout.addRow("Headset", self.device)
-        setup_layout.addRow("Profile", self.profile_choice)
+        profile_row = QHBoxLayout()
+        profile_row.addWidget(self.profile_choice, 1)
+        new_profile = QPushButton("New")
+        new_profile.setToolTip("Create a new empty profile for this headset.")
+        new_profile.clicked.connect(self.new_profile)
+        rename_profile = QPushButton("Rename")
+        rename_profile.clicked.connect(self.rename_profile)
+        duplicate_profile = QPushButton("Duplicate")
+        duplicate_profile.clicked.connect(self.duplicate_profile)
+        delete_profile = QPushButton("Delete")
+        delete_profile.clicked.connect(self.delete_profile)
+        for button in (new_profile, rename_profile, duplicate_profile, delete_profile):
+            profile_row.addWidget(button)
+        setup_layout.addRow("Profile", profile_row)
         layout.addWidget(setup)
 
         status_box = QGroupBox("Connection / Is it working?")
@@ -146,6 +161,9 @@ class AudioLabWindow(QMainWindow):
         self.history_btn = QPushButton("Measurement history")
         self.history_btn.setToolTip("Show saved measurement results for this PC.")
         self.history_btn.clicked.connect(self._show_measurement_history)
+        self.bypass_btn = QPushButton("Bypass EQ")
+        self.bypass_btn.setToolTip("Apply a flat profile temporarily without deleting your saved profile. Click again to restore.")
+        self.bypass_btn.clicked.connect(self._toggle_bypass)
         refresh_status = QPushButton("Refresh status")
         refresh_status.clicked.connect(lambda: self._refresh_apo_status())
         open_config = QPushButton("Open APO config")
@@ -153,7 +171,7 @@ class AudioLabWindow(QMainWindow):
         open_editor = QPushButton("Open APO Editor")
         open_editor.clicked.connect(self._open_apo_editor)
         for w in (apply_apo, check, self.ab_test_btn, self.measure_btn, self.history_btn,
-                  refresh_status, open_config, open_editor):
+                  self.bypass_btn, refresh_status, open_config, open_editor):
             status_actions.addWidget(w)
         status_actions.addStretch(1)
         status_layout.addLayout(status_actions)
@@ -220,6 +238,12 @@ class AudioLabWindow(QMainWindow):
         actions = QHBoxLayout()
         save = QPushButton("Save profile")
         save.clicked.connect(self.save_profile)
+        export_profile = QPushButton("Export profile...")
+        export_profile.setToolTip("Save this profile as a JSON file you can back up or share.")
+        export_profile.clicked.connect(self.export_profile_json)
+        import_profile = QPushButton("Import profile...")
+        import_profile.setToolTip("Load a profile JSON file exported by AudioLab.")
+        import_profile.clicked.connect(self.import_profile_json)
         export = QPushButton("Export APO config...")
         export.clicked.connect(self.export_apo)
         export_native = QPushButton("Export native config")
@@ -227,6 +251,8 @@ class AudioLabWindow(QMainWindow):
         about = QPushButton("About")
         about.clicked.connect(self._show_about)
         actions.addWidget(save)
+        actions.addWidget(export_profile)
+        actions.addWidget(import_profile)
         actions.addWidget(export)
         actions.addWidget(export_native)
         actions.addStretch(1)
@@ -265,14 +291,14 @@ class AudioLabWindow(QMainWindow):
     def _device_changed(self, _index):
         self._return_profile = None
         self._active_game_profile = None
+        self._bypass_restore_profile = None
+        if hasattr(self, "bypass_btn"):
+            self.bypass_btn.setText("Bypass EQ")
         self.profile = self._current_profile()
         self._refresh_profile_choices(self.profile.name)
         if hasattr(self, "preset_pick"):
             self._refresh_preset_choices()
-        for slider, gain in zip(self.sliders, self.profile.graphic_gains):
-            slider.setValue(round(gain))
-        if hasattr(self, "band_form"):
-            self._reload_band_rows()
+        self._load_profile_into_ui(self.profile)
         if hasattr(self, "game_timer") and self.game_timer.isActive():
             self._poll_game_profiles()
 
@@ -306,15 +332,11 @@ class AudioLabWindow(QMainWindow):
         profile = self.profile_choice.itemData(index)
         if profile is None:
             return
-        self.profile = profile
-        for slider, gain in zip(self.sliders, self.profile.graphic_gains):
-            slider.setValue(round(gain))
-        self._sync_slider_labels()
-        self._reload_band_rows()
-        if hasattr(self, "apo_target_pattern"):
-            self.apo_target_pattern.setText(getattr(self.profile, "apo_device_pattern", ""))
-            self._refresh_apo_devices()
-        self._schedule_auto_apply(f"Profile selected: {profile.name}")
+        if self._bypass_restore_profile is not None:
+            self._bypass_restore_profile = None
+            if hasattr(self, "bypass_btn"):
+                self.bypass_btn.setText("Bypass EQ")
+        self._load_profile_into_ui(profile, status=f"Profile selected: {profile.name}")
 
     def _make_status_icon(self, color: str) -> QIcon:
         pixmap = QPixmap(32, 32)
@@ -641,6 +663,79 @@ class AudioLabWindow(QMainWindow):
         if self._measure_dialog is not None:
             self._measure_dialog.close()
             self._measure_dialog = None
+
+    def _toggle_bypass(self):
+        if self._bypass_restore_profile is None:
+            self._bypass_restore_profile = deepcopy(self.profile)
+            flat = EqualizerProfile(
+                name=f"{self.profile.name} (bypass)",
+                device_id=self.profile.device_id,
+                graphic_gains=[0.0] * len(GRAPHIC_FREQUENCIES),
+                parametric_bands=[],
+                preamp_db=0.0,
+                source="bypass",
+                notes="Temporary bypass profile (flat).",
+                apo_device_pattern=getattr(self.profile, "apo_device_pattern", ""),
+            )
+            self._load_profile_into_ui(flat, status="EQ bypassed (flat)")
+            self.bypass_btn.setText("Restore EQ")
+            self._set_status_indicator("warn", "EQ bypass is active. Click Restore EQ to return to your profile.")
+            return
+
+        restored = self._bypass_restore_profile
+        self._bypass_restore_profile = None
+        self._load_profile_into_ui(restored, status=f"Restored profile: {restored.name}")
+        self.bypass_btn.setText("Bypass EQ")
+
+    def export_profile_json(self):
+        default = f"{self.profile.name}.audiolab-profile.json".replace(" ", "-")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export AudioLab profile", default, "AudioLab profile (*.json)")
+        if not path:
+            return
+        Path(path).write_text(json.dumps(self.profile.to_dict(), indent=2), encoding="utf-8")
+        self._set_status_indicator("ready", f"Exported profile to {path}")
+
+    def import_profile_json(self):
+        selected, _ = QFileDialog.getOpenFileName(
+            self, "Import AudioLab profile", "", "AudioLab profile (*.json);;JSON files (*.json)")
+        if not selected:
+            return
+        try:
+            raw = json.loads(Path(selected).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            QMessageBox.warning(self, "Could not import profile", f"Could not read profile JSON:\n{error}")
+            return
+
+        candidates = raw if isinstance(raw, list) else [raw]
+        profiles: list[EqualizerProfile] = []
+        for item in candidates:
+            if not isinstance(item, dict):
+                continue
+            try:
+                profiles.append(EqualizerProfile.from_dict(item))
+            except Exception:
+                continue
+        if not profiles:
+            QMessageBox.warning(self, "Could not import profile",
+                                "No valid AudioLab profile objects were found in that file.")
+            return
+
+        device_id = self.device.currentData()
+        profile = next((p for p in profiles if p.device_id == device_id), profiles[0])
+        profile = deepcopy(profile)
+        if profile.device_id != device_id:
+            profile.device_id = device_id
+        profile.name = self._unique_profile_name(profile.name, profile.device_id)
+        profile.apo_device_pattern = profile.apo_device_pattern or getattr(self.profile, "apo_device_pattern", "")
+
+        self._bypass_restore_profile = None
+        self.bypass_btn.setText("Bypass EQ")
+        self._load_profile_into_ui(profile, status=f"Imported profile: {profile.name}")
+        self.stack.setCurrentIndex(0)
+        QMessageBox.information(
+            self, "Profile imported",
+            f"Loaded '{profile.name}'.\n\nReview it, then click Save profile to keep it.")
 
     def _check_stale_measurement(self):
         """Offer to restore a profile left behind by an interrupted measurement."""
@@ -1042,6 +1137,27 @@ class AudioLabWindow(QMainWindow):
         quick.addWidget(reset)
         quick.addStretch(1)
         layout.addLayout(quick)
+
+        preamp_row = QHBoxLayout()
+        preamp_row.addWidget(QLabel("Output gain (preamp)"))
+        self.preamp_spin = QDoubleSpinBox()
+        self.preamp_spin.setRange(-24.0, 12.0)
+        self.preamp_spin.setDecimals(1)
+        self.preamp_spin.setSingleStep(0.5)
+        self.preamp_spin.setSuffix(" dB")
+        self.preamp_spin.setToolTip("Overall output level written to Equalizer APO. Use negative values to prevent clipping when boosting bands.")
+        self.preamp_spin.setValue(float(self.profile.preamp_db))
+        self.preamp_spin.valueChanged.connect(self._preamp_changed)
+        preamp_row.addWidget(self.preamp_spin)
+        auto_headroom = QPushButton("Auto headroom")
+        auto_headroom.setToolTip("Set preamp to the negative peak boost so boosted EQ is less likely to clip.")
+        auto_headroom.clicked.connect(self._auto_headroom)
+        zero_preamp = QPushButton("0 dB")
+        zero_preamp.clicked.connect(lambda: self.preamp_spin.setValue(0.0))
+        preamp_row.addWidget(auto_headroom)
+        preamp_row.addWidget(zero_preamp)
+        preamp_row.addStretch(1)
+        layout.addLayout(preamp_row)
         layout.addStretch(1)
         return page
 
@@ -1056,6 +1172,27 @@ class AudioLabWindow(QMainWindow):
             if i < len(self.profile.graphic_gains):
                 label.setText(self._format_db(self.profile.graphic_gains[i]))
 
+    def _sync_preamp_control(self):
+        if not hasattr(self, "preamp_spin"):
+            return
+        self.preamp_spin.blockSignals(True)
+        self.preamp_spin.setValue(float(getattr(self.profile, "preamp_db", 0.0)))
+        self.preamp_spin.blockSignals(False)
+
+    def _load_profile_into_ui(self, profile: EqualizerProfile, *, status: str | None = None):
+        self.profile = profile
+        self._refresh_profile_choices(profile.name)
+        self._reload_band_rows()
+        for slider, gain in zip(self.sliders, profile.graphic_gains):
+            slider.setValue(round(gain))
+        self._sync_slider_labels()
+        self._sync_preamp_control()
+        if hasattr(self, "apo_target_pattern"):
+            self.apo_target_pattern.setText(getattr(profile, "apo_device_pattern", ""))
+            self._refresh_apo_devices()
+        if status:
+            self._schedule_auto_apply(status)
+
     def _nudge_bands(self, indexes, delta: float):
         for i in indexes:
             self.profile.graphic_gains[i] = max(-12.0, min(12.0, self.profile.graphic_gains[i] + delta))
@@ -1065,11 +1202,26 @@ class AudioLabWindow(QMainWindow):
             self.response_graph.update()
         self._schedule_auto_apply("Quick EQ adjustment")
 
+    def _preamp_changed(self, value):
+        self.profile.preamp_db = float(value)
+        if hasattr(self, "response_graph"):
+            self.response_graph.update()
+        self._schedule_auto_apply("Output gain changed")
+
+    def _auto_headroom(self):
+        peak = max([0.0] + [float(v) for v in self.profile.graphic_gains]
+                   + [float(b.gain_db) for b in self.profile.parametric_bands if b.enabled])
+        target = -peak
+        self.preamp_spin.setValue(float(target))
+        self._set_status_indicator("ready", f"Preamp set to {target:+.1f} dB for headroom")
+
     def _reset_flat(self):
         for i in range(len(self.profile.graphic_gains)):
             self.profile.graphic_gains[i] = 0.0
             self.sliders[i].setValue(0)
+        self.profile.preamp_db = 0.0
         self._sync_slider_labels()
+        self._sync_preamp_control()
         if hasattr(self, "response_graph"):
             self.response_graph.update()
         self._schedule_auto_apply("Reset to flat")
@@ -1225,33 +1377,119 @@ class AudioLabWindow(QMainWindow):
         if native_bridge_enabled(self.settings):
             export_profile_for_native(self.profile)
 
+    def _is_same_profile(self, left: EqualizerProfile, right: EqualizerProfile) -> bool:
+        return left.device_id == right.device_id and left.name == right.name
+
+    def _unique_profile_name(self, desired: str, device_id: str) -> str:
+        existing = {p.name.casefold() for p in self.profiles if p.device_id == device_id}
+        if desired.casefold() not in existing:
+            return desired
+        suffix = 2
+        while True:
+            candidate = f"{desired} ({suffix})"
+            if candidate.casefold() not in existing:
+                return candidate
+            suffix += 1
+
     def save_profile(self):
-        found = next((i for i, p in enumerate(self.profiles) if p.device_id == self.profile.device_id and p.name == self.profile.name), None)
-        if found is None: self.profiles.append(self.profile)
-        else: self.profiles[found] = self.profile
+        found = next((i for i, p in enumerate(self.profiles)
+                      if self._is_same_profile(p, self.profile)), None)
+        if found is None:
+            self.profiles.append(deepcopy(self.profile))
+        else:
+            self.profiles[found] = deepcopy(self.profile)
         self.store.save(self.profiles)
         self._refresh_profile_choices(self.profile.name)
         self._sync_native_bridge()
         self._schedule_auto_apply("Profile saved")
         QMessageBox.information(self, "Saved", "Profile saved on this PC.")
 
-    def create_personal(self):
-        self.profile = make_personal_profile(self.device.currentData(), [c.currentData() for c in self.ratings])
-        self._reload_band_rows()
-        for slider, gain in zip(self.sliders, self.profile.graphic_gains): slider.setValue(round(gain))
-        self._sync_slider_labels()
+    def new_profile(self):
+        name, ok = QInputDialog.getText(self, "New profile", "Profile name:", text="New profile")
+        if not ok or not name.strip():
+            return
+        profile = EqualizerProfile(
+            self._unique_profile_name(name.strip(), self.device.currentData()),
+            self.device.currentData(),
+            [0.0] * len(GRAPHIC_FREQUENCIES),
+            source="manual",
+            notes="Blank profile.",
+            apo_device_pattern=getattr(self.profile, "apo_device_pattern", ""),
+        )
+        self._bypass_restore_profile = None
+        if hasattr(self, "bypass_btn"):
+            self.bypass_btn.setText("Bypass EQ")
+        self._load_profile_into_ui(profile, status=f"New profile: {profile.name}")
         self.stack.setCurrentIndex(0)
-        self._schedule_auto_apply("Personal profile created")
+
+    def rename_profile(self):
+        current = self.profile
+        name, ok = QInputDialog.getText(self, "Rename profile", "New name:", text=current.name)
+        if not ok or not name.strip():
+            return
+        new_name = name.strip()
+        if new_name.casefold() != current.name.casefold():
+            new_name = self._unique_profile_name(new_name, current.device_id)
+        for profile in self.profiles:
+            if self._is_same_profile(profile, current):
+                profile.name = new_name
+        current.name = new_name
+        if self._bypass_restore_profile is not None:
+            self._bypass_restore_profile.name = new_name
+        self.store.save(self.profiles)
+        self._refresh_profile_choices(new_name)
+        self._sync_native_bridge()
+        self._schedule_auto_apply(f"Profile renamed: {new_name}")
+
+    def duplicate_profile(self):
+        source = deepcopy(self.profile)
+        source.name = self._unique_profile_name(f"{self.profile.name} copy", self.profile.device_id)
+        source.source = "manual"
+        self._bypass_restore_profile = None
+        if hasattr(self, "bypass_btn"):
+            self.bypass_btn.setText("Bypass EQ")
+        self._load_profile_into_ui(source, status=f"Duplicated profile: {source.name}")
+        self.stack.setCurrentIndex(0)
+
+    def delete_profile(self):
+        matches = [p for p in self.profiles if self._is_same_profile(p, self.profile)]
+        if not matches:
+            QMessageBox.information(self, "Profile not saved", "This profile is not saved yet. Nothing to delete.")
+            return
+        answer = QMessageBox.question(
+            self, "Delete profile?",
+            f"Delete '{self.profile.name}' from this PC?\n\nThis does not change the current APO config until you apply another profile.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        self.profiles = [p for p in self.profiles if not self._is_same_profile(p, self.profile)]
+        self.store.save(self.profiles)
+        replacement = next((p for p in self.profiles if p.device_id == self.device.currentData()),
+                           EqualizerProfile("Default", self.device.currentData()))
+        self._bypass_restore_profile = None
+        if hasattr(self, "bypass_btn"):
+            self.bypass_btn.setText("Bypass EQ")
+        self._load_profile_into_ui(replacement)
+        self._set_status_indicator("warn", f"Deleted profile. Loaded '{replacement.name}' (not applied).")
+
+    def create_personal(self):
+        profile = make_personal_profile(self.device.currentData(), [c.currentData() for c in self.ratings])
+        profile.apo_device_pattern = getattr(self.profile, "apo_device_pattern", "")
+        self._bypass_restore_profile = None
+        if hasattr(self, "bypass_btn"):
+            self.bypass_btn.setText("Bypass EQ")
+        self._load_profile_into_ui(profile, status="Personal profile created")
+        self.stack.setCurrentIndex(0)
 
     def apply_preset_profile(self):
         preset_id = self.preset_pick.currentData()
-        base = self.profile if self.profile and self.profile.source != "game_template" else None
-        self.profile = make_preset_profile(self.device.currentData(), preset_id, base_profile=base)
-        self._reload_band_rows()
-        for slider, gain in zip(self.sliders, self.profile.graphic_gains): slider.setValue(round(gain))
-        self._sync_slider_labels()
+        base = self.profile if self.profile and self.profile.source not in {"game_template", "bypass"} else None
+        profile = make_preset_profile(self.device.currentData(), preset_id, base_profile=base)
+        self._bypass_restore_profile = None
+        if hasattr(self, "bypass_btn"):
+            self.bypass_btn.setText("Bypass EQ")
+        self._load_profile_into_ui(profile, status=f"Preset loaded: {profile.name}")
         self.stack.setCurrentIndex(0)
-        self._schedule_auto_apply(f"Preset loaded: {self.profile.name}")
 
     def import_eq_file(self):
         selected, _ = QFileDialog.getOpenFileName(
@@ -1259,20 +1497,18 @@ class AudioLabWindow(QMainWindow):
             "EQ text files (*.txt *.csv);;All files (*)")
         if not selected:
             return
-        base = self.profile if self.profile and self.profile.source != "game_template" else None
+        base = self.profile if self.profile and self.profile.source not in {"game_template", "bypass"} else None
         try:
             profile = profile_from_file(Path(selected), self.device.currentData(),
                                         base_profile=base)
         except EqImportError as error:
             QMessageBox.warning(self, "Could not import EQ", str(error))
             return
-        self.profile = profile
-        self._reload_band_rows()
-        for slider, gain in zip(self.sliders, profile.graphic_gains):
-            slider.setValue(round(gain))
-        self._sync_slider_labels()
+        self._bypass_restore_profile = None
+        if hasattr(self, "bypass_btn"):
+            self.bypass_btn.setText("Bypass EQ")
+        self._load_profile_into_ui(profile, status=f"Imported EQ: {profile.name}")
         self.stack.setCurrentIndex(0)
-        self._schedule_auto_apply(f"Imported EQ: {profile.name}")
         QMessageBox.information(
             self, "EQ imported",
             f"Loaded '{profile.name}'.\n\n{profile.notes}\n\n"
@@ -1281,17 +1517,17 @@ class AudioLabWindow(QMainWindow):
     def create_game_profile(self):
         name = self.game_name.text().strip() or "My game"
         device_id = self.device.currentData()
-        base_profile = self.profile if self.profile.source != "game_template" else next(
+        base_profile = self.profile if self.profile.source not in {"game_template", "bypass"} else next(
             (p for p in self.profiles
-             if p.device_id == device_id and p.source != "game_template"), None)
-        self.profile = make_game_profile(
+             if p.device_id == device_id and p.source not in {"game_template", "bypass"}), None)
+        profile = make_game_profile(
             device_id, name, self.game_goal.currentData(),
             self.game_executable.text().strip(), base_profile)
-        self._reload_band_rows()
-        for slider, gain in zip(self.sliders, self.profile.graphic_gains): slider.setValue(round(gain))
-        self._sync_slider_labels()
+        self._bypass_restore_profile = None
+        if hasattr(self, "bypass_btn"):
+            self.bypass_btn.setText("Bypass EQ")
+        self._load_profile_into_ui(profile, status="Game profile created")
         self.stack.setCurrentIndex(0)
-        self._schedule_auto_apply("Game profile created")
 
     def _pick_game_executable(self):
         try:
