@@ -1,13 +1,14 @@
 import sys
 from copy import deepcopy
 from pathlib import Path
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QThread, QUrl, Signal
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPixmap
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
-    QFrame, QGroupBox, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea, QSlider,
-    QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget, QLineEdit, QFileDialog, QInputDialog)
+    QFrame, QGroupBox, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QProgressDialog,
+    QPushButton, QScrollArea, QSlider, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget,
+    QLineEdit, QFileDialog, QInputDialog)
 from audiolab.models.profile import EqualizerProfile, HEADPHONES, GRAPHIC_FREQUENCIES, PeakingBand
 from audiolab.services.storage import ProfileStore, config_path, load_app_settings, save_app_settings
 from audiolab.services.startup import is_startup_enabled, set_startup_enabled
@@ -23,7 +24,35 @@ from audiolab.integrations.equalizer_apo import (
 from audiolab.services.native_bridge import (
     export_profile_for_native, native_bridge_enabled, native_config_path, set_native_bridge_enabled,
 )
+from audiolab.services.apo_verify import (
+    find_capture_diag,
+    find_playback_diag,
+    resolve_measurement_endpoint,
+    verify_apo_effect,
+)
 from audiolab.ui.response_graph import ResponseGraph
+
+
+class _ApoMeasurementWorker(QThread):
+    progress = Signal(str, int)
+    result_ready = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, profile, config_path):
+        super().__init__()
+        self.profile = profile
+        self.config_path = config_path
+
+    def run(self):
+        try:
+            result = verify_apo_effect(
+                self.profile, self.config_path,
+                progress=lambda message, value: self.progress.emit(message, value),
+            )
+        except Exception as error:
+            self.failed.emit(str(error))
+        else:
+            self.result_ready.emit(result)
 
 
 class AudioLabWindow(QMainWindow):
@@ -47,6 +76,8 @@ class AudioLabWindow(QMainWindow):
         self._ab_test_timer = QTimer(self)
         self._ab_test_timer.setSingleShot(True)
         self._ab_test_timer.timeout.connect(self._ab_test_tick)
+        self._measure_worker = None
+        self._measure_dialog = None
         self.device = QComboBox()
         for headset in HEADPHONES:
             self.device.addItem(headset.name, headset.id)
@@ -98,15 +129,18 @@ class AudioLabWindow(QMainWindow):
         check = QPushButton("Check audio is affected")
         check.clicked.connect(self._show_diagnostics)
         self.ab_test_btn = QPushButton("A/B test sound (obvious)")
-        self.ab_test_btn.setToolTip("Temporarily applies a very obvious EQ and plays a tone. Auto-restores after 12s or on click.")
+        self.ab_test_btn.setToolTip("Temporarily applies a very obvious EQ and plays a tone. Auto-restores after about 30s or on click.")
         self.ab_test_btn.clicked.connect(self._toggle_ab_test)
+        self.measure_btn = QPushButton("Measure APO effect")
+        self.measure_btn.setToolTip("Play a test tone and measure whether Equalizer APO changes it. Shows PASS/FAIL.")
+        self.measure_btn.clicked.connect(self._measure_apo_effect)
         refresh_status = QPushButton("Refresh status")
         refresh_status.clicked.connect(lambda: self._refresh_apo_status())
         open_config = QPushButton("Open APO config")
         open_config.clicked.connect(self._open_apo_config)
         open_editor = QPushButton("Open APO Editor")
         open_editor.clicked.connect(self._open_apo_editor)
-        for w in (apply_apo, check, self.ab_test_btn, refresh_status, open_config, open_editor):
+        for w in (apply_apo, check, self.ab_test_btn, self.measure_btn, refresh_status, open_config, open_editor):
             status_actions.addWidget(w)
         status_actions.addStretch(1)
         status_layout.addLayout(status_actions)
@@ -126,9 +160,13 @@ class AudioLabWindow(QMainWindow):
         self.apo_device_pick.currentIndexChanged.connect(self._apo_device_pick_changed)
         refresh_devices = QPushButton("Refresh devices")
         refresh_devices.clicked.connect(self._refresh_apo_devices)
+        sound_settings = QPushButton("Windows sound settings")
+        sound_settings.setToolTip("Open Windows Sound settings to choose the device you actually listen on.")
+        sound_settings.clicked.connect(self._open_sound_settings)
         target_row.addWidget(self.apo_target_pattern, 2)
         target_row.addWidget(self.apo_device_pick, 2)
         target_row.addWidget(refresh_devices)
+        target_row.addWidget(sound_settings)
         status_layout.addLayout(target_row)
         layout.addWidget(status_box)
 
@@ -384,7 +422,7 @@ class AudioLabWindow(QMainWindow):
         self._ab_test_ticks = 0
         self._ab_test_active = True
         self.ab_test_btn.setText("Stop A/B test (restore)")
-        self.ab_test_label.setText("A/B TEST ACTIVE: alternating QUIET and LOUD 1kHz EQ every 3s. Listen for a clear volume/tone change.")
+        self.ab_test_label.setText("A/B TEST ACTIVE: alternating QUIET and LOUD 1kHz EQ every 4s. Listen for a clear volume/tone change.")
         self._refresh_apo_status("A/B test active")
         self._ab_test_tick()
 
@@ -422,7 +460,7 @@ class AudioLabWindow(QMainWindow):
         self.ab_test_label.setText(f"A/B TEST ACTIVE: {state}. Alternating every 4s. Click Stop to restore.")
         self._refresh_apo_status(f"A/B test: {'loud' if obvious else 'quiet'}")
         # Brief delay before tone gives APO time to reload the updated config.
-        QTimer.singleShot(350, lambda o=obvious: self._ab_test_active and self._ab_test_state == ("obvious" if o else "normal") and self.play_tone(1000, 0.0, seconds=5.0))
+        QTimer.singleShot(800, lambda o=obvious: self._ab_test_active and self._ab_test_state == ("obvious" if o else "normal") and self.play_tone(1000, 0.0, seconds=5.0))
         if self._ab_test_ticks >= 8:
             self.ab_test_label.setText(f"A/B TEST ACTIVE: {state}. Finishing and restoring...")
             QTimer.singleShot(3500, self._stop_ab_test)
@@ -454,6 +492,73 @@ class AudioLabWindow(QMainWindow):
             self._refresh_apo_status("A/B test restored")
         except Exception as error:
             QMessageBox.warning(self, "Could not restore profile", f"A/B test ended but restore failed: {error}\n\nClick Apply to Equalizer APO to reapply your profile.")
+
+    def _measure_apo_effect(self):
+        if self._measure_worker is not None and self._measure_worker.isRunning():
+            return
+        if self._ab_test_active:
+            self._stop_ab_test()
+        config = discover_apo_config()
+        if config is None:
+            QMessageBox.warning(self, "Equalizer APO not found", "Could not find Equalizer APO config.txt. Install/locate Equalizer APO first.")
+            return
+        if find_capture_diag() is None or find_playback_diag() is None:
+            QMessageBox.warning(
+                self,
+                "Measurement helper missing",
+                "The native audio helpers are not built.\n\n"
+                "Run:\n"
+                "  .\\native\\scripts\\configure-dev.ps1\n"
+                "  .\\native\\scripts\\build-dev.ps1\n\n"
+                "Expected:\n"
+                "  build\\native\\audiolab_capture_diag.exe\n"
+                "  build\\native\\audiolab_wasapi_diag.exe",
+            )
+            return
+        self.measure_btn.setEnabled(False)
+        self._measure_dialog = QProgressDialog("Preparing APO measurement...", None, 0, 100, self)
+        self._measure_dialog.setWindowTitle("Measure APO effect")
+        self._measure_dialog.setWindowModality(Qt.WindowModal)
+        self._measure_dialog.setMinimumDuration(0)
+        self._measure_dialog.setAutoClose(False)
+        self._measure_dialog.setAutoReset(False)
+        self._measure_dialog.show()
+        self._measure_worker = _ApoMeasurementWorker(deepcopy(self.profile), config)
+        self._measure_worker.progress.connect(self._measurement_progress)
+        self._measure_worker.result_ready.connect(self._measurement_finished)
+        self._measure_worker.failed.connect(self._measurement_failed)
+        self._measure_worker.finished.connect(self._measurement_thread_done)
+        self._measure_worker.start()
+
+    def _measurement_progress(self, message, value):
+        if self._measure_dialog is not None:
+            self._measure_dialog.setLabelText(message)
+            self._measure_dialog.setValue(int(value))
+
+    def _measurement_finished(self, result):
+        self._close_measure_dialog()
+        QMessageBox.information(self, "APO measurement result", result.summary())
+
+    def _measurement_failed(self, message):
+        self._close_measure_dialog()
+        QMessageBox.warning(self, "APO measurement failed", message)
+
+    def _measurement_thread_done(self):
+        self._close_measure_dialog()
+        self.measure_btn.setEnabled(True)
+        worker = self._measure_worker
+        self._measure_worker = None
+        if worker is not None:
+            worker.deleteLater()
+
+    def _close_measure_dialog(self):
+        if self._measure_dialog is not None:
+            self._measure_dialog.close()
+            self._measure_dialog = None
+
+    def _open_sound_settings(self):
+        QDesktopServices.openUrl(QUrl("ms-settings:sound"))
+        self._refresh_apo_status("Choose your headset as the Windows output device, then click Measure APO effect.")
 
     def _open_apo_config(self):
         status = get_apo_status()
@@ -554,6 +659,15 @@ class AudioLabWindow(QMainWindow):
             text += " | warning: target not seen in current playback devices"
             if level == "ready":
                 level = "warn"
+        endpoint, endpoint_label = resolve_measurement_endpoint(self.profile)
+        if endpoint:
+            default_device = QMediaDevices.defaultAudioOutput()
+            default_id = bytes(default_device.id()).decode("utf-8", "ignore") if not default_device.isNull() else ""
+            if default_id and endpoint.casefold() not in default_id.casefold():
+                text += (f" | Windows default is '{default_device.description()}', not '{endpoint_label}'"
+                         " - set the target as default to hear the EQ everywhere")
+                if level == "ready":
+                    level = "warn"
         if status["last_profile"] and status["last_applied_at"]:
             extra = f"{status['last_profile']} @ {status['last_applied_at']}"
             if status.get("last_apply_status"):
@@ -932,9 +1046,23 @@ class AudioLabWindow(QMainWindow):
         layout.addStretch(1)
         return page
 
+    def _target_audio_device(self):
+        """Route test tones to the headset endpoint AudioLab is equalizing."""
+        endpoint, _ = resolve_measurement_endpoint(self.profile)
+        if not endpoint:
+            return QMediaDevices.defaultAudioOutput()
+        for device in QMediaDevices.audioOutputs():
+            device_id = bytes(device.id()).decode("utf-8", "ignore")
+            if endpoint.casefold() in device_id.casefold():
+                return device
+        return None
+
     def play_tone(self, frequency, gain_db=0.0, seconds=2.0):
         tone_path = self.tone_dir / f"tone-{frequency}-{gain_db:g}-{seconds:g}s.wav"
         write_test_tone(tone_path, frequency, gain_db, seconds=seconds)
+        target = self._target_audio_device()
+        if target is not None:
+            self.audio_output.setDevice(target)
         self.player.stop()
         self.player.setSource(QUrl.fromLocalFile(str(tone_path)))
         self.player.play()

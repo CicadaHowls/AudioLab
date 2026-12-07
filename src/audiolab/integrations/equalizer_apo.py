@@ -101,6 +101,11 @@ def list_windows_playback_devices() -> list[dict]:
                         iface = read("{b3f8fa53-0004-438e-9003-51a46e139bfc},6")
                 except OSError:
                     continue
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, f"{root}\\{guid}") as device_key:
+                        state = int(winreg.QueryValueEx(device_key, "DeviceState")[0])
+                except (OSError, ValueError):
+                    state = 0
                 name = friendly or desc or iface
                 if not name:
                     continue
@@ -121,7 +126,8 @@ def list_windows_playback_devices() -> list[dict]:
                 details = [p for p in (desc, iface) if p and p.casefold() != name.casefold()]
                 if details:
                     label = f"{name} [{ ' / '.join(dict.fromkeys(details)) }]"
-                devices.append({"id": guid, "name": name, "interface": iface, "label": label, "pattern": pattern})
+                devices.append({"id": guid, "name": name, "interface": iface, "label": label,
+                                "pattern": pattern, "state": state})
     except Exception:
         return []
     devices.sort(key=lambda d: d["label"].casefold())

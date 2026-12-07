@@ -16,6 +16,7 @@
 
 #include "config_loader.h"
 #include "engine.h"
+#include "wasapi_device.h"
 
 #pragma comment(lib, "ole32.lib")
 
@@ -67,12 +68,13 @@ int main(int argc, char** argv) {
   using audiolab::native::NativeEngine;
 
   if (argc < 3) {
-    std::cerr << "usage: audiolab_capture_diag <config.json> <output.wav> [seconds]\n";
+    std::cerr << "usage: audiolab_capture_diag <config.json> <output.wav> [seconds] [endpoint]\n";
     return 2;
   }
   const std::string config_path = argv[1];
   const std::string output_path = argv[2];
   const double seconds = argc > 3 ? std::stod(argv[3]) : 5.0;
+  const std::wstring selector = argc > 4 ? audiolab::native::Widen(argv[4]) : std::wstring();
 
   ComInit com;
   if (FAILED(com.hr())) { std::cerr << "CoInitializeEx failed\n"; return 1; }
@@ -87,8 +89,12 @@ int main(int argc, char** argv) {
   HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                 __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator));
   if (FAILED(hr)) { std::cerr << "MMDeviceEnumerator failed\n"; return 1; }
-  hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
-  if (FAILED(hr)) { std::cerr << "GetDefaultAudioEndpoint failed\n"; goto cleanup; }
+  hr = audiolab::native::GetRenderDevice(enumerator, selector, &device);
+  if (FAILED(hr)) {
+    std::cerr << "No active render endpoint matched the requested selector\n";
+    goto cleanup;
+  }
+  std::cout << "Capture device: " << audiolab::native::Narrow(audiolab::native::GetDeviceId(device)) << "\n";
   hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client));
   if (FAILED(hr)) { std::cerr << "Activate IAudioClient failed\n"; goto cleanup; }
   hr = client->GetMixFormat(&mix);

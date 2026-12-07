@@ -14,6 +14,7 @@
 
 #include "config_loader.h"
 #include "engine.h"
+#include "wasapi_device.h"
 
 #pragma comment(lib, "ole32.lib")
 
@@ -37,11 +38,13 @@ int main(int argc, char** argv) {
   using audiolab::native::NativeEngine;
 
   if (argc < 2) {
-    std::cerr << "usage: audiolab_wasapi_diag <config.json> [seconds]\n";
+    std::cerr << "usage: audiolab_wasapi_diag <config.json> [seconds] [frequency_hz] [endpoint]\n";
     return 2;
   }
 
   const double seconds = argc > 2 ? std::stod(argv[2]) : 2.0;
+  const double frequency_hz = argc > 3 ? std::stod(argv[3]) : 220.0;
+  const std::wstring selector = argc > 4 ? audiolab::native::Widen(argv[4]) : std::wstring();
   ComInit com;
   if (FAILED(com.hr())) {
     std::cerr << "CoInitializeEx failed\n";
@@ -57,8 +60,12 @@ int main(int argc, char** argv) {
   HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                 __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator));
   if (FAILED(hr)) { std::cerr << "MMDeviceEnumerator failed\n"; return 1; }
-  hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
-  if (FAILED(hr)) { std::cerr << "GetDefaultAudioEndpoint failed\n"; goto cleanup; }
+  hr = audiolab::native::GetRenderDevice(enumerator, selector, &device);
+  if (FAILED(hr)) {
+    std::cerr << "No active render endpoint matched the requested selector\n";
+    goto cleanup;
+  }
+  std::cout << "Playback device: " << audiolab::native::Narrow(audiolab::native::GetDeviceId(device)) << "\n";
   hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client));
   if (FAILED(hr)) { std::cerr << "Activate IAudioClient failed\n"; goto cleanup; }
   hr = client->GetMixFormat(&mix);
@@ -118,7 +125,7 @@ int main(int argc, char** argv) {
       std::vector<double> block(static_cast<size_t>(frames) * mix->nChannels, 0.0);
       for (UINT32 f = 0; f < frames; ++f) {
         double t = static_cast<double>(written + f) / mix->nSamplesPerSec;
-        double s = 0.05 * std::sin(2.0 * kPi * 220.0 * t);
+        double s = 0.05 * std::sin(2.0 * kPi * frequency_hz * t);
         for (UINT32 c = 0; c < mix->nChannels; ++c) block[f * mix->nChannels + c] = s;
       }
       engine.ProcessInterleaved(block.data(), frames, mix->nChannels, static_cast<double>(mix->nSamplesPerSec));
