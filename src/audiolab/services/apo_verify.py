@@ -66,8 +66,8 @@ class VerificationResult:
                 f"The {self.tone_hz:g} Hz test tone was {abs(self.difference_db):.1f} dB "
                 f"{direction} in the loud state.\n"
                 f"{measured}\n"
-                "To hear the EQ in Spotify and games, make this the Windows default "
-                "output device (Settings > System > Sound)."
+                "If you don't hear the EQ in Spotify or games, set this device as the "
+                "Windows default output (Settings > System > Sound)."
             )
         return (
             "FAIL: no meaningful EQ change was measured.\n\n"
