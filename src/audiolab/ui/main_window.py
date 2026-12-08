@@ -589,17 +589,34 @@ class AudioLabWindow(QMainWindow):
         if config is None:
             QMessageBox.warning(self, "Equalizer APO not found", "Could not find Equalizer APO config.txt. Install/locate Equalizer APO first.")
             return
+        modes = ["Live listen A/B (uses your own music, no test tone)", "Obvious test tone (alternating loud/quiet)"]
+        mode, ok = QInputDialog.getItem(self, "A/B test mode", "Choose A/B mode:", modes, 0, False)
+        if not ok:
+            return
         self._ab_test_restore_profile = deepcopy(self.profile)
+        self._ab_test_mode = "live" if mode.startswith("Live") else "tone"
         self._ab_test_state = "normal"
         self._ab_test_ticks = 0
         self._ab_test_active = True
         self.ab_test_btn.setText("Stop A/B test (restore)")
-        self.ab_test_label.setText("A/B TEST ACTIVE: alternating QUIET and LOUD 1kHz EQ every 4s. Listen for a clear volume/tone change.")
+        if self._ab_test_mode == "live":
+            self.ab_test_label.setText("A/B TEST ACTIVE (live): switching between YOUR EQ and FLAT every 5s while your own music plays. Click Stop to restore.")
+        else:
+            self.ab_test_label.setText("A/B TEST ACTIVE: alternating QUIET and LOUD 1kHz EQ every 4s. Listen for a clear volume/tone change.")
         self._refresh_apo_status("A/B test active")
         self._ab_test_tick()
 
     def _ab_test_profile(self, obvious: bool) -> EqualizerProfile:
         base = deepcopy(self._ab_test_restore_profile or self.profile)
+        if getattr(self, "_ab_test_mode", "tone") == "live":
+            if not obvious:
+                base.name = f"{base.name} [A/B FLAT]"
+                base.graphic_gains = [0.0] * len(GRAPHIC_FREQUENCIES)
+                base.parametric_bands = []
+                base.preamp_db = 0.0
+                return base
+            base.name = f"{base.name} [A/B YOUR EQ]"
+            return base
         base.parametric_bands = []
         base.preamp_db = -3.0
         if not obvious:
@@ -627,17 +644,25 @@ class AudioLabWindow(QMainWindow):
             self.ab_test_label.setText(f"A/B test error: {error}")
             self._stop_ab_test()
             return
-        state = "LOUD (+12 dB @ 1 kHz)" if obvious else "QUIET (-12 dB @ 1 kHz)"
         self._ab_test_ticks += 1
-        self.ab_test_label.setText(f"A/B TEST ACTIVE: {state}. Alternating every 4s. Click Stop to restore.")
-        self._refresh_apo_status(f"A/B test: {'loud' if obvious else 'quiet'}")
-        # Brief delay before tone gives APO time to reload the updated config.
-        QTimer.singleShot(800, lambda o=obvious: self._ab_test_active and self._ab_test_state == ("obvious" if o else "normal") and self.play_tone(1000, 0.0, seconds=5.0))
-        if self._ab_test_ticks >= 8:
+        if getattr(self, "_ab_test_mode", "tone") == "live":
+            state = "YOUR EQ" if obvious else "FLAT (no EQ)"
+            self.ab_test_label.setText(f"A/B TEST ACTIVE (live): {state}. Switching every 5s while your music plays. Click Stop to restore.")
+            self._refresh_apo_status(f"A/B test live: {'your EQ' if obvious else 'flat'}")
+            interval = 5000
+            max_ticks = 24
+        else:
+            state = "LOUD (+12 dB @ 1 kHz)" if obvious else "QUIET (-12 dB @ 1 kHz)"
+            self.ab_test_label.setText(f"A/B TEST ACTIVE: {state}. Alternating every 4s. Click Stop to restore.")
+            self._refresh_apo_status(f"A/B test: {'loud' if obvious else 'quiet'}")
+            QTimer.singleShot(800, lambda o=obvious: self._ab_test_active and self._ab_test_state == ("obvious" if o else "normal") and self.play_tone(1000, 0.0, seconds=5.0))
+            interval = 4000
+            max_ticks = 8
+        if self._ab_test_ticks >= max_ticks:
             self.ab_test_label.setText(f"A/B TEST ACTIVE: {state}. Finishing and restoring...")
             QTimer.singleShot(3500, self._stop_ab_test)
             return
-        self._ab_test_timer.start(4000)
+        self._ab_test_timer.start(interval)
 
     def _stop_ab_test(self):
         self._ab_test_timer.stop()
