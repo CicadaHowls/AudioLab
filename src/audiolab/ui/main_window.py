@@ -7,7 +7,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
-    QFrame, QGroupBox, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QProgressDialog,
+    QFrame, QGroupBox, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressDialog,
     QPushButton, QScrollArea, QSlider, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget,
     QLineEdit, QFileDialog, QInputDialog)
 from audiolab.models.profile import EqualizerProfile, HEADPHONES, GRAPHIC_FREQUENCIES, PeakingBand
@@ -101,6 +101,7 @@ class AudioLabWindow(QMainWindow):
         self.stack.addWidget(self._simple_page())
         self.stack.addWidget(self._advanced_page())
         self.stack.addWidget(self._tools_page())
+        self.stack.addWidget(self._troubleshooting_page())
         root = QWidget()
         layout = QVBoxLayout(root)
         layout.setSpacing(10)
@@ -109,12 +110,13 @@ class AudioLabWindow(QMainWindow):
         identity = QVBoxLayout()
         title = QLabel("AudioLab")
         title.setStyleSheet("font-size: 22px; font-weight: 700;")
-        subtitle = QLabel("System-wide EQ via Equalizer APO bridge (personal mode)")
+        subtitle = QLabel("System-wide EQ (Equalizer APO bridge)")
         subtitle.setStyleSheet("color: #555;")
         identity.addWidget(title)
         identity.addWidget(subtitle)
         top.addLayout(identity, 1)
-        for text, index in (("Simple EQ", 0), ("Advanced EQ", 1), ("Personalize", 2)):
+        nav = [("EQ", 0), ("Advanced EQ", 1), ("Personalize", 2), ("Troubleshooting", 3)]
+        for text, index in nav:
             button = QPushButton(text)
             button.clicked.connect(lambda checked=False, i=index: self.stack.setCurrentIndex(i))
             top.addWidget(button)
@@ -126,21 +128,20 @@ class AudioLabWindow(QMainWindow):
         setup_layout.addRow("Headset", self.device)
         profile_row = QHBoxLayout()
         profile_row.addWidget(self.profile_choice, 1)
-        new_profile = QPushButton("New")
-        new_profile.setToolTip("Create a new empty profile for this headset.")
-        new_profile.clicked.connect(self.new_profile)
-        rename_profile = QPushButton("Rename")
-        rename_profile.clicked.connect(self.rename_profile)
-        duplicate_profile = QPushButton("Duplicate")
-        duplicate_profile.clicked.connect(self.duplicate_profile)
-        delete_profile = QPushButton("Delete")
-        delete_profile.clicked.connect(self.delete_profile)
-        for button in (new_profile, rename_profile, duplicate_profile, delete_profile):
+        for label, tip, handler in (
+            ("New", "Create a new empty profile for this headset.", self.new_profile),
+            ("Rename", "Rename the selected profile.", self.rename_profile),
+            ("Duplicate", "Duplicate the selected profile.", self.duplicate_profile),
+            ("Delete", "Delete the selected saved profile from this PC.", self.delete_profile),
+        ):
+            button = QPushButton(label)
+            button.setToolTip(tip)
+            button.clicked.connect(handler)
             profile_row.addWidget(button)
         setup_layout.addRow("Profile", profile_row)
         layout.addWidget(setup)
 
-        status_box = QGroupBox("Connection / Is it working?")
+        status_box = QGroupBox("Status")
         status_layout = QVBoxLayout(status_box)
         self.apo_status = QLabel()
         self.apo_status.setWordWrap(True)
@@ -149,63 +150,22 @@ class AudioLabWindow(QMainWindow):
 
         status_actions = QHBoxLayout()
         apply_apo = QPushButton("Apply to Equalizer APO")
+        apply_apo.setToolTip("Write the current profile to Equalizer APO now.")
         apply_apo.clicked.connect(self.apply_to_apo)
-        check = QPushButton("Check audio is affected")
-        check.clicked.connect(self._show_diagnostics)
-        self.ab_test_btn = QPushButton("A/B test sound (obvious)")
-        self.ab_test_btn.setToolTip("Temporarily applies a very obvious EQ and plays a tone. Auto-restores after about 30s or on click.")
-        self.ab_test_btn.clicked.connect(self._toggle_ab_test)
-        self.measure_btn = QPushButton("Measure APO effect")
-        self.measure_btn.setToolTip("Play a test tone and measure whether Equalizer APO changes it. Shows PASS/FAIL.")
-        self.measure_btn.clicked.connect(self._measure_apo_effect)
-        self.history_btn = QPushButton("Measurement history")
-        self.history_btn.setToolTip("Show saved measurement results for this PC.")
-        self.history_btn.clicked.connect(self._show_measurement_history)
         self.bypass_btn = QPushButton("Bypass EQ")
         self.bypass_btn.setToolTip("Apply a flat profile temporarily without deleting your saved profile. Click again to restore.")
         self.bypass_btn.clicked.connect(self._toggle_bypass)
-        refresh_status = QPushButton("Refresh status")
-        refresh_status.clicked.connect(lambda: self._refresh_apo_status())
-        open_config = QPushButton("Open APO config")
-        open_config.clicked.connect(self._open_apo_config)
-        open_editor = QPushButton("Open APO Editor")
-        open_editor.clicked.connect(self._open_apo_editor)
-        for w in (apply_apo, check, self.ab_test_btn, self.measure_btn, self.history_btn,
-                  self.bypass_btn, refresh_status, open_config, open_editor):
+        self.measure_btn = QPushButton("Measure APO effect")
+        self.measure_btn.setToolTip("Play a test tone and measure whether Equalizer APO changes it. Shows PASS/FAIL.")
+        self.measure_btn.clicked.connect(self._measure_apo_effect)
+        troubleshoot = QPushButton("Troubleshooting...")
+        troubleshoot.setToolTip("Open device targeting, diagnostics, logs, and config tools.")
+        troubleshoot.clicked.connect(lambda: self.stack.setCurrentIndex(3))
+        for w in (apply_apo, self.bypass_btn, self.measure_btn, troubleshoot):
             status_actions.addWidget(w)
+        self._measure_buttons = [self.measure_btn]
         status_actions.addStretch(1)
         status_layout.addLayout(status_actions)
-        self.ab_test_label = QLabel("")
-        self.ab_test_label.setWordWrap(True)
-        self.ab_test_label.setStyleSheet("color:#8a2b00; font-weight:600;")
-        status_layout.addWidget(self.ab_test_label)
-
-        target_row = QHBoxLayout()
-        target_row.addWidget(QLabel("APO target device pattern"))
-        self.apo_target_pattern = QLineEdit()
-        self.apo_target_pattern.setPlaceholderText("Blank = headset default. Pick your actual output device for best accuracy.")
-        self.apo_target_pattern.setText(getattr(self.profile, "apo_device_pattern", ""))
-        self.apo_target_pattern.editingFinished.connect(self._apo_target_pattern_changed)
-        self.apo_device_pick = QComboBox()
-        self.apo_device_pick.setMinimumWidth(260)
-        self.apo_device_pick.currentIndexChanged.connect(self._apo_device_pick_changed)
-        refresh_devices = QPushButton("Refresh devices")
-        refresh_devices.clicked.connect(self._refresh_apo_devices)
-        sound_settings = QPushButton("Windows sound settings")
-        sound_settings.setToolTip("Open Windows Sound settings to choose the device you actually listen on.")
-        sound_settings.clicked.connect(self._open_sound_settings)
-        target_row.addWidget(self.apo_target_pattern, 2)
-        target_row.addWidget(self.apo_device_pick, 2)
-        target_row.addWidget(refresh_devices)
-        target_row.addWidget(sound_settings)
-        status_layout.addLayout(target_row)
-
-        diag_row = QHBoxLayout()
-        copy_diag = QPushButton("Copy diagnostics")
-        copy_diag.clicked.connect(self._copy_diagnostics)
-        diag_row.addWidget(copy_diag)
-        diag_row.addStretch(1)
-        status_layout.addLayout(diag_row)
         layout.addWidget(status_box)
 
         options = QGroupBox("Options")
@@ -370,6 +330,8 @@ class AudioLabWindow(QMainWindow):
         self.apo_status.setText(text)
         self.apo_status.setStyleSheet(
             f"padding: 6px 8px; border-radius: 4px; background: {bg}; color: {fg}; border: 1px solid {dot};")
+        if hasattr(self, "troubleshoot_status"):
+            self.troubleshoot_status.setText(text)
         icon = self._make_status_icon(dot)
         if hasattr(self, "tray") and self.tray is not None:
             self.tray.setIcon(icon)
@@ -410,6 +372,98 @@ class AudioLabWindow(QMainWindow):
         QShortcut(QKeySequence('Ctrl+B'), self, activated=self._toggle_bypass)
         QShortcut(QKeySequence('Ctrl+S'), self, activated=self.save_profile)
         QShortcut(QKeySequence('Ctrl+M'), self, activated=self._measure_apo_effect)
+
+    def _troubleshooting_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.addWidget(QLabel(
+            "Use these tools when AudioLab looks connected but you cannot hear a difference, "
+            "or when Windows is using a different output device."))
+
+        target_box = QGroupBox("Output device targeting")
+        target_layout = QVBoxLayout(target_box)
+        target_layout.addWidget(QLabel(
+            "AudioLab writes its EQ for a specific APO device pattern. Pick the actual Windows output "
+            "you listen to. Leave blank only when you intentionally want the headset default pattern."))
+        target_row = QHBoxLayout()
+        target_row.addWidget(QLabel("APO target device pattern"))
+        self.apo_target_pattern = QLineEdit()
+        self.apo_target_pattern.setPlaceholderText("Blank = headset default. Pick the actual output device for best accuracy.")
+        self.apo_target_pattern.setText(getattr(self.profile, "apo_device_pattern", ""))
+        self.apo_target_pattern.editingFinished.connect(self._apo_target_pattern_changed)
+        target_row.addWidget(self.apo_target_pattern, 2)
+        target_layout.addLayout(target_row)
+        pick_row = QHBoxLayout()
+        self.apo_device_pick = QComboBox()
+        self.apo_device_pick.setMinimumWidth(260)
+        self.apo_device_pick.currentIndexChanged.connect(self._apo_device_pick_changed)
+        refresh_devices = QPushButton("Refresh devices")
+        refresh_devices.clicked.connect(self._refresh_apo_devices)
+        sound_settings = QPushButton("Windows sound settings")
+        sound_settings.setToolTip("Open Windows Sound settings to choose the device you actually listen on.")
+        sound_settings.clicked.connect(self._open_sound_settings)
+        pick_row.addWidget(self.apo_device_pick, 2)
+        pick_row.addWidget(refresh_devices)
+        pick_row.addWidget(sound_settings)
+        target_layout.addLayout(pick_row)
+        layout.addWidget(target_box)
+
+        verify_box = QGroupBox("Verify / diagnostics")
+        verify_layout = QVBoxLayout(verify_box)
+        verify_actions = QHBoxLayout()
+        for text, tip, handler in (
+            ("Check audio is affected", "Run connection/config checks for the current profile.", self._show_diagnostics),
+            ("A/B test sound (obvious)", "Temporarily apply a very obvious EQ and play a tone. Auto-restores.", self._toggle_ab_test),
+            ("Measure APO effect", "Play a 1 kHz tone and capture loopback to measure PASS/FAIL.", self._measure_apo_effect),
+            ("Measurement history", "Show saved measurement results for this PC.", self._show_measurement_history),
+            ("Copy diagnostics", "Copy detailed diagnostics to the clipboard.", self._copy_diagnostics),
+            ("Refresh status", "Refresh Equalizer APO status and device information.", lambda: self._refresh_apo_status()),
+        ):
+            button = QPushButton(text)
+            button.setToolTip(tip)
+            button.clicked.connect(handler)
+            verify_actions.addWidget(button)
+            if text == "A/B test sound (obvious)":
+                self.ab_test_btn = button
+            if text == "Measure APO effect":
+                self.measure_btn_trouble = button
+            if text == "Measurement history":
+                self.history_btn = button
+        verify_actions.addStretch(1)
+        if hasattr(self, '_measure_buttons'):
+            self._measure_buttons.append(self.measure_btn_trouble)
+        verify_layout.addLayout(verify_actions)
+        self.ab_test_label = QLabel("")
+        self.ab_test_label.setWordWrap(True)
+        self.ab_test_label.setStyleSheet("color:#8a2b00; font-weight:600;")
+        verify_layout.addWidget(self.ab_test_label)
+        layout.addWidget(verify_box)
+
+        config_box = QGroupBox("Equalizer APO files")
+        config_layout = QHBoxLayout(config_box)
+        open_config = QPushButton("Open APO config")
+        open_config.clicked.connect(self._open_apo_config)
+        open_editor = QPushButton("Open APO Editor")
+        open_editor.clicked.connect(self._open_apo_editor)
+        config_layout.addWidget(open_config)
+        config_layout.addWidget(open_editor)
+        config_layout.addStretch(1)
+        layout.addWidget(config_box)
+
+        details_box = QGroupBox("Status details")
+        details_layout = QVBoxLayout(details_box)
+        self.troubleshoot_status = QLabel("")
+        self.troubleshoot_status.setWordWrap(True)
+        self.troubleshoot_status.setStyleSheet("color:#555;")
+        details_layout.addWidget(self.troubleshoot_status)
+        self.diag_details = QPlainTextEdit()
+        self.diag_details.setReadOnly(True)
+        self.diag_details.setMinimumHeight(180)
+        self.diag_details.setPlaceholderText("Click 'Check audio is affected' to show detailed checks here.")
+        details_layout.addWidget(self.diag_details)
+        layout.addWidget(details_box)
+        layout.addStretch(1)
+        return page
 
     def _setup_tray(self):
         self.tray = None
@@ -510,17 +564,18 @@ class AudioLabWindow(QMainWindow):
 
     def _show_diagnostics(self):
         text, ok = self._diagnostics_text()
-        msg = QMessageBox(self)
-        msg.setWindowTitle("AudioLab diagnostics")
-        msg.setIcon(QMessageBox.Information if ok else QMessageBox.Warning)
-        msg.setText("AudioLab connection checks")
-        msg.setDetailedText(text)
-        msg.setInformativeText("All checks passed." if ok else "Some checks need attention. Open Details for steps.")
-        msg.exec()
+        if hasattr(self, "diag_details"):
+            self.diag_details.setPlainText(text)
+        if hasattr(self, "stack"):
+            self.stack.setCurrentIndex(3)
+        self._set_status_indicator("ready" if ok else "warn",
+                                   "Diagnostics updated in Troubleshooting." if ok else "Diagnostics found issues. See Troubleshooting.")
 
     def _copy_diagnostics(self):
         text, ok = self._diagnostics_text()
         QApplication.clipboard().setText(text)
+        if hasattr(self, "diag_details"):
+            self.diag_details.setPlainText(text)
         self._set_status_indicator("ready" if ok else "warn", "Diagnostics copied to clipboard.")
 
     def _toggle_ab_test(self):
@@ -632,7 +687,8 @@ class AudioLabWindow(QMainWindow):
                 "  build\\native\\audiolab_wasapi_diag.exe",
             )
             return
-        self.measure_btn.setEnabled(False)
+        for button in getattr(self, '_measure_buttons', [self.measure_btn]):
+            button.setEnabled(False)
         self._measure_dialog = QProgressDialog("Preparing APO measurement...", None, 0, 100, self)
         self._measure_dialog.setWindowTitle("Measure APO effect")
         self._measure_dialog.setWindowModality(Qt.WindowModal)
@@ -684,7 +740,8 @@ class AudioLabWindow(QMainWindow):
 
     def _measurement_thread_done(self):
         self._close_measure_dialog()
-        self.measure_btn.setEnabled(True)
+        for button in getattr(self, '_measure_buttons', [self.measure_btn]):
+            button.setEnabled(True)
         worker = self._measure_worker
         self._measure_worker = None
         if worker is not None:
@@ -1144,7 +1201,7 @@ class AudioLabWindow(QMainWindow):
 
     def _simple_page(self):
         page = QWidget(); layout = QVBoxLayout(page)
-        intro = QLabel("10-band graphic equalizer (+/-12 dB). Adjust sliders, then Save profile. Auto-apply can push changes to Equalizer APO.")
+        intro = QLabel("10-band graphic equalizer (+/-12 dB). Adjust sliders, then Save profile. Use Troubleshooting if you don't hear a change.")
         intro.setWordWrap(True)
         layout.addWidget(intro)
         row = QHBoxLayout(); self.sliders = []; self.slider_value_labels = []
