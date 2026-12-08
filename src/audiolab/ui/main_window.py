@@ -1907,6 +1907,16 @@ class AudioLabWindow(QMainWindow):
         if ok and item:
             self.game_executable.setText(item)
 
+    def _browse_game_executable(self):
+        selected, _ = QFileDialog.getOpenFileName(
+            self, "Select game executable", "", "Game executable (*.exe);;All files (*.*)")
+        if not selected:
+            return
+        path = Path(selected)
+        self.game_executable.setText(path.name)
+        if hasattr(self, "game_name") and not self.game_name.text().strip():
+            self.game_name.setText(path.stem.replace("_", " ").replace("-", " ").strip())
+
     def export_apo(self):
         path, _ = QFileDialog.getSaveFileName(self, "Export Equalizer APO config", "audiolab.txt", "Text files (*.txt)")
         if path:

@@ -105,7 +105,7 @@ def _pick_exe(folder: Path, game_name: str) -> Path | None:
         return None
     if not exes:
         return None
-    bad = ("unins", "crash", "report", "setup", "launcher", "redistrib", "vc_redist", "dxsetup", "unitycrash")
+    bad = ("unins", "crash", "report", "setup", "launcher", "redistrib", "vc_redist", "dxsetup", "unitycrash", "dotnet", "directx", "vcredist", "installer")
     preferred = []
     fallback = []
     name_hint = re.sub(r"[^a-z0-9]+", "", game_name.casefold())
