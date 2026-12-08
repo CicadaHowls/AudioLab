@@ -15,7 +15,8 @@ from audiolab.services.storage import ProfileStore, config_path, load_app_settin
 from audiolab.services.startup import is_startup_enabled, set_startup_enabled
 from audiolab import __version__
 from audiolab.services.calibration import QUESTIONS, RATING_OPTIONS, make_personal_profile, write_reference_clip, write_test_tone
-from audiolab.services.game_profiles import make_game_profile
+from audiolab.services.game_profiles import list_game_types, make_game_profile, recommend_for_executable, recommend_for_game_name
+from audiolab.services.installed_games import scan_installed_games
 from audiolab.services.presets import list_preset_names, make_preset_profile
 from audiolab.services.game_detection import find_running_game_profile, running_process_names
 from audiolab.integrations.equalizer_apo import (
@@ -584,17 +585,25 @@ class AudioLabWindow(QMainWindow):
             return
         self._start_ab_test()
 
-    def _start_ab_test(self):
+    def _start_live_ab_test(self):
+        """Start A/B using the user's own music (no test tone)."""
+        if self._ab_test_active:
+            self._stop_ab_test()
+        self._start_ab_test(mode="live")
+
+    def _start_ab_test(self, mode: str | None = None):
         config = discover_apo_config()
         if config is None:
             QMessageBox.warning(self, "Equalizer APO not found", "Could not find Equalizer APO config.txt. Install/locate Equalizer APO first.")
             return
-        modes = ["Live listen A/B (uses your own music, no test tone)", "Obvious test tone (alternating loud/quiet)"]
-        mode, ok = QInputDialog.getItem(self, "A/B test mode", "Choose A/B mode:", modes, 0, False)
-        if not ok:
-            return
+        if mode is None:
+            modes = ["Live listen A/B (uses your own music, no test tone)", "Obvious test tone (alternating loud/quiet)"]
+            picked, ok = QInputDialog.getItem(self, "A/B test mode", "Choose A/B mode:", modes, 0, False)
+            if not ok:
+                return
+            mode = "live" if picked.startswith("Live") else "tone"
         self._ab_test_restore_profile = deepcopy(self.profile)
-        self._ab_test_mode = "live" if mode.startswith("Live") else "tone"
+        self._ab_test_mode = mode
         self._ab_test_state = "normal"
         self._ab_test_ticks = 0
         self._ab_test_active = True
@@ -1450,7 +1459,7 @@ class AudioLabWindow(QMainWindow):
             choice = QComboBox()
             for value, label in RATING_OPTIONS:
                 choice.addItem(label, value)
-            choice.setCurrentIndex(2)  # Sounds good
+            choice.setCurrentIndex(3)  # Sounds good
             controls.addWidget(QLabel("Your answer:"))
             controls.addWidget(choice, 1)
             if question.frequency:
@@ -1463,9 +1472,16 @@ class AudioLabWindow(QMainWindow):
             p_layout.addWidget(box)
             self.ratings.append(choice)
 
+        action_row = QHBoxLayout()
         make = QPushButton("Create personal profile")
         make.clicked.connect(self.create_personal)
-        p_layout.addWidget(make)
+        live_ab = QPushButton("Live A/B (your music)")
+        live_ab.setToolTip("Switch between your current EQ and flat while your own music plays.")
+        live_ab.clicked.connect(self._start_live_ab_test)
+        action_row.addWidget(make)
+        action_row.addWidget(live_ab)
+        action_row.addStretch(1)
+        p_layout.addLayout(action_row)
         layout.addWidget(personal)
 
         presets_box = QGroupBox("Preset profiles (starter curves)")
@@ -1485,15 +1501,30 @@ class AudioLabWindow(QMainWindow):
 
         game_box = QGroupBox("Game profile starter")
         g_layout = QVBoxLayout(game_box)
-        g_layout.addWidget(QLabel("Creates an editable starting profile based on the selected listening profile. Auto-switch uses process name only (no live audio analysis)."))
-        self.game_name = QLineEdit(); self.game_name.setPlaceholderText("Game name (e.g. Cyberpunk 2077)")
+        g_layout.addWidget(QLabel("Creates an editable starting profile from curated game/genre recommendations (no live game-audio analysis). Auto-switch uses process name only."))
+        installed_row = QHBoxLayout()
+        installed_row.addWidget(QLabel("Detected installed game:"))
+        self.installed_game_pick = QComboBox()
+        self.installed_game_pick.addItem("Select a detected game (optional)", None)
+        scan_games = QPushButton("Scan installed games")
+        scan_games.setToolTip("Scan common Steam/Epic locations for installed games (files/folders only).")
+        scan_games.clicked.connect(self._scan_installed_games)
+        use_game = QPushButton("Use selected")
+        use_game.clicked.connect(self._use_installed_game)
+        installed_row.addWidget(self.installed_game_pick, 1)
+        installed_row.addWidget(scan_games)
+        installed_row.addWidget(use_game)
+        g_layout.addLayout(installed_row)
+        self.game_name = QLineEdit(); self.game_name.setPlaceholderText("Game name (e.g. Fortnite, World of Warships, Metro Exodus)")
         self.game_goal = QComboBox()
-        self.game_goal.addItem("Open-world RPG / story immersion", "open_world_rpg")
-        self.game_goal.addItem("Cinematic immersion", "cinematic")
-        self.game_goal.addItem("Competitive footsteps / detail", "competitive")
-        self.game_goal.addItem("Balanced", "balanced")
+        for key, label in list_game_types():
+            self.game_goal.addItem(label, key)
+        # default to immersive FPS (good general pick) then user can change
+        idx = self.game_goal.findData("open_world_rpg")
+        if idx >= 0:
+            self.game_goal.setCurrentIndex(idx)
         exe_row = QHBoxLayout()
-        self.game_executable = QLineEdit(); self.game_executable.setPlaceholderText("Optional .exe for auto-switch, e.g. Cyberpunk2077.exe")
+        self.game_executable = QLineEdit(); self.game_executable.setPlaceholderText("Optional .exe for auto-switch, e.g. FortniteClient-Win64-Shipping.exe")
         pick_exe = QPushButton("Pick running process")
         pick_exe.clicked.connect(self._pick_game_executable)
         exe_row.addWidget(self.game_executable, 1)
@@ -1504,6 +1535,12 @@ class AudioLabWindow(QMainWindow):
         game = QPushButton("Create game profile")
         game.clicked.connect(self.create_game_profile)
         g_layout.addWidget(game)
+        self.game_recommendation = QLabel("Tip: enter a game name to get a recommended type (Fortnite, World of Warships, Metro series supported).")
+        self.game_recommendation.setWordWrap(True)
+        self.game_recommendation.setStyleSheet("color:#555;")
+        g_layout.addWidget(self.game_recommendation)
+        self.game_name.textChanged.connect(self._update_game_recommendation)
+        self.game_executable.textChanged.connect(self._update_game_recommendation)
         layout.addWidget(game_box)
 
         layout.addStretch(1)
@@ -1699,15 +1736,70 @@ class AudioLabWindow(QMainWindow):
             f"Loaded '{profile.name}'.\n\n{profile.notes}\n\n"
             "Review the curve, then click Save profile to keep it.")
 
+    def _scan_installed_games(self):
+        self._set_status_indicator("warn", "Scanning installed games (Steam/Epic)...")
+        QApplication.processEvents()
+        try:
+            games = scan_installed_games()
+        except Exception as error:
+            QMessageBox.warning(self, "Game scan failed", f"Could not scan installed games:\n{error}")
+            self._refresh_apo_status()
+            return
+        self.installed_game_pick.blockSignals(True)
+        self.installed_game_pick.clear()
+        self.installed_game_pick.addItem("Select a detected game (optional)", None)
+        for game in games:
+            label = f"{game.name} ({game.source})" + (f" - {game.exe_name}" if game.exe_name else "")
+            self.installed_game_pick.addItem(label, game)
+        self.installed_game_pick.blockSignals(False)
+        self._set_status_indicator("ready", f"Found {len(games)} installed game(s). Select one to prefill a profile.")
+
+    def _use_installed_game(self):
+        game = self.installed_game_pick.currentData() if hasattr(self, "installed_game_pick") else None
+        if game is None:
+            return
+        self.game_name.setText(game.name)
+        self.game_executable.setText(game.exe_name)
+        rec = recommend_for_executable(game.exe_name) or recommend_for_game_name(game.name)
+        if rec:
+            idx = self.game_goal.findData(rec.goal)
+            if idx >= 0:
+                self.game_goal.setCurrentIndex(idx)
+            self.game_recommendation.setText(f"Recommendation for {rec.label}: {rec.note}")
+        else:
+            self.game_recommendation.setText(f"Detected {game.name}. Pick the closest game type, then create the profile.")
+
+    def _update_game_recommendation(self):
+        if not hasattr(self, "game_recommendation"):
+            return
+        name = self.game_name.text().strip() if hasattr(self, "game_name") else ""
+        exe = self.game_executable.text().strip() if hasattr(self, "game_executable") else ""
+        rec = recommend_for_game_name(name) or recommend_for_executable(exe)
+        if rec:
+            goal_label = self.game_goal.itemText(self.game_goal.findData(rec.goal)) if self.game_goal.findData(rec.goal) >= 0 else rec.goal
+            self.game_recommendation.setText(f"Suggested for {rec.label}: {goal_label}. {rec.note}")
+        elif name or exe:
+            self.game_recommendation.setText("No exact game match. Pick the closest type (FPS competitive, RPG/story, horror, racing/sim, etc.) and fine-tune by ear.")
+        else:
+            self.game_recommendation.setText("Tip: enter a game name to get a recommended type (Fortnite, World of Warships, Metro series supported).")
+
     def create_game_profile(self):
         name = self.game_name.text().strip() or "My game"
         device_id = self.device.currentData()
+        executable = self.game_executable.text().strip()
+        rec = recommend_for_game_name(name) or recommend_for_executable(executable)
+        if rec:
+            # Preselect recommendation when the game is recognized.
+            idx = self.game_goal.findData(rec.goal)
+            if idx >= 0 and self.game_goal.currentData() != rec.goal:
+                # keep user's explicit choice if they changed it away from recommendation? only nudge via label
+                pass
         base_profile = self.profile if self.profile.source not in {"game_template", "bypass"} else next(
             (p for p in self.profiles
              if p.device_id == device_id and p.source not in {"game_template", "bypass"}), None)
         profile = make_game_profile(
             device_id, name, self.game_goal.currentData(),
-            self.game_executable.text().strip(), base_profile)
+            executable, base_profile)
         self._bypass_restore_profile = None
         if hasattr(self, "bypass_btn"):
             self.bypass_btn.setText("Bypass EQ")

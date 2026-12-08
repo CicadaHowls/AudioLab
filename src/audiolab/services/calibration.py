@@ -16,50 +16,81 @@ class CalibrationQuestion:
     frequency: int = 0  # optional tone preview frequency
 
 
+# Music-first, plain-language questions. These create a starting point, not a diagnosis.
 QUESTIONS = (
     CalibrationQuestion(
-        "bass",
-        "Bass",
-        "How does bass feel in your music?",
-        "Think kick drums, bass guitar, and rumble. If it booms or muddies vocals, choose Less.",
-        80,
+        "sub_bass",
+        "Sub-bass / rumble",
+        "How does deep rumble feel (bass drops, explosions, kick thump)?",
+        "Too much can sound boomy or muddy. Too little can feel weak or thin.",
+        50,
+    ),
+    CalibrationQuestion(
+        "bass_punch",
+        "Bass punch",
+        "How punchy are kick drums and bass guitar?",
+        "This is the 'hit' of bass, not just the rumble. If it overwhelms vocals, reduce it.",
+        100,
     ),
     CalibrationQuestion(
         "warmth",
         "Warmth / body",
-        "How do voices and instruments sound in the middle?",
-        "If vocals sound thin, add a little. If they sound boxy or muddy, choose Less.",
+        "How much body do voices and instruments have?",
+        "Too much can sound boxy or muddy. Too little can sound thin.",
         250,
     ),
     CalibrationQuestion(
         "vocals",
-        "Vocals / presence",
+        "Vocals / clarity",
         "Can you hear voices and lead instruments clearly?",
-        "This affects lyrics, dialog, and the main instrument sitting in front of the mix.",
-        2000,
+        "Affects lyrics, dialog, and the main instrument sitting in front of the mix.",
+        1500,
+    ),
+    CalibrationQuestion(
+        "presence",
+        "Presence / edge",
+        "Do vocals/guitars sound forward or too sharp?",
+        "A little helps clarity. Too much can sound harsh, shouty, or tiring.",
+        3000,
+    ),
+    CalibrationQuestion(
+        "sibilance",
+        "S / T harshness",
+        "Do S, T, and cymbal sounds feel sharp or hissy?",
+        "If they sting your ears, reduce this. If they sound dull, add a little.",
+        6000,
     ),
     CalibrationQuestion(
         "treble",
-        "Treble / detail",
-        "How are cymbals, consonants, and detail?",
-        "If S/T sounds are sharp or tiring, choose Less. If details are dull, choose More.",
-        6000,
+        "Treble detail",
+        "How much detail do you hear in cymbals and high notes?",
+        "This adds detail and crispness. Too much can get fatiguing over time.",
+        8000,
     ),
     CalibrationQuestion(
         "air",
         "Air / sparkle",
-        "How much top-end sparkle do you want?",
-        "This is subtle 'air'. Too much can sound hissy; too little can sound closed-in.",
-        10000,
+        "How much top-end sparkle/air do you want?",
+        "Subtle 'space' and openness. Too much can sound hissy; too little can sound closed-in.",
+        12000,
+    ),
+    CalibrationQuestion(
+        "overall",
+        "Overall brightness",
+        "Overall, is the sound too dark or too bright?",
+        "Use this as a gentle final tilt. Fine-tune with sliders after creating the profile.",
+        0,
     ),
 )
 
 RATING_OPTIONS = (
-    (-2, "Too much / reduce"),
-    (-1, "A little too much"),
+    (-3, "Much less"),
+    (-2, "Less"),
+    (-1, "Slightly less"),
     (0, "Sounds good"),
-    (1, "A little too little"),
-    (2, "Too little / boost"),
+    (1, "Slightly more"),
+    (2, "More"),
+    (3, "Much more"),
 )
 
 
@@ -146,25 +177,32 @@ def write_reference_clip(path, seconds: float = 12.0, sample_rate: int = 48000,
         output.writeframes(frames)
 
 
+def _step(value: int) -> float:
+    """Convert a -3..+3 answer to a small dB step. Smaller than before for precision."""
+    return int(value) * 0.8
+
+
 def make_personal_profile(device_id: str, ratings: list[int]) -> EqualizerProfile:
-    """Ratings span -2 (reduce) to +2 (boost); returns a conservative starting curve."""
-    if len(ratings) != len(QUESTIONS) or any(not -2 <= int(v) <= 2 for v in ratings):
-        raise ValueError(f"Provide {len(QUESTIONS)} preference ratings from -2 through +2")
-    bass, warmth, vocals, treble, air = [int(v) for v in ratings]
-    # Map 5 intuitive questions to 10 graphic bands (31,62,125,250,500,1k,2k,4k,8k,16k Hz).
+    """Ratings span -3 (much less) to +3 (much more); returns a conservative starting curve."""
+    if len(ratings) != len(QUESTIONS) or any(not -3 <= int(v) <= 3 for v in ratings):
+        raise ValueError(f"Provide {len(QUESTIONS)} preference ratings from -3 through +3")
+    sub_bass, bass_punch, warmth, vocals, presence, sibilance, treble, air, overall = [int(v) for v in ratings]
+    # Map 9 intuitive answers to 10 graphic bands (31,62,125,250,500,1k,2k,4k,8k,16k Hz).
+    # Each answer has a narrow primary effect and small neighboring influence.
+    tilt = _step(overall) * 0.25
     anchors = (
-        bass * 1.2,                        # 31
-        bass * 1.0,                        # 62
-        (bass * 0.3 + warmth * 0.8),       # 125
-        warmth * 1.0,                      # 250
-        (warmth * 0.4 + vocals * 0.4),     # 500
-        vocals * 1.0,                      # 1k
-        (vocals * 0.8 + treble * 0.2),     # 2k
-        treble * 1.0,                      # 4k
-        (treble * 0.7 + air * 0.5),        # 8k
-        air * 1.0,                         # 16k
+        _step(sub_bass) * 1.0 - tilt,                                  # 31
+        _step(sub_bass) * 0.55 + _step(bass_punch) * 0.75 - tilt * 0.5,  # 62
+        _step(bass_punch) * 0.8 + _step(warmth) * 0.35,               # 125
+        _step(warmth) * 1.0,                                            # 250
+        _step(warmth) * 0.35 + _step(vocals) * 0.35,                  # 500
+        _step(vocals) * 0.9 + _step(presence) * 0.25,                 # 1k
+        _step(vocals) * 0.35 + _step(presence) * 0.9,                 # 2k
+        _step(presence) * 0.3 + _step(sibilance) * 0.6 + _step(treble) * 0.35 + tilt * 0.5,  # 4k
+        _step(sibilance) * 0.45 + _step(treble) * 0.8 + _step(air) * 0.2 + tilt * 0.8,       # 8k
+        _step(air) * 1.0 + _step(treble) * 0.15 + tilt,                # 16k
     )
-    gains = [max(-5.0, min(5.0, round(float(value), 1))) for value in anchors]
+    gains = [max(-6.0, min(6.0, round(float(value), 1))) for value in anchors]
     return EqualizerProfile(
         "Personal listening profile",
         device_id,

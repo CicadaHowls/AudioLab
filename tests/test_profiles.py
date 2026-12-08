@@ -10,14 +10,14 @@ def test_profile_round_trip():
 
 
 def test_calibration_creates_profile():
-    result = make_personal_profile("headset", [1, 0, -1, 1, -1])
+    result = make_personal_profile("headset", [1, 0, -1, 1, -1, 0, 2, -1, 0])
     assert result.device_id == "headset" and result.source == "guided_calibration"
     assert len(result.graphic_gains) == 10
 
 
 def test_invalid_calibration_rejected():
     with pytest.raises(ValueError): make_personal_profile("headset", [0])
-    with pytest.raises(ValueError): make_personal_profile("headset", [0,0,0,0,3])
+    with pytest.raises(ValueError): make_personal_profile("headset", [0,0,0,0,0,0,0,0,4])
 
 
 def test_game_profile_explains_limit():
@@ -27,7 +27,7 @@ def test_game_profile_explains_limit():
 
 def test_open_world_rpg_profile_is_available():
     result = make_game_profile("headset", "My RPG", "open_world_rpg", "game.exe")
-    assert result.name == "My RPG - Open World RPG"
+    assert result.name == "My RPG - Open-world RPG / story immersion"
     assert result.source == "game_template"
     assert result.game_executable == "game.exe"
     assert EqualizerProfile.from_dict(result.to_dict()) == result
