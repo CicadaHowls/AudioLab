@@ -10,14 +10,14 @@ def test_profile_round_trip():
 
 
 def test_calibration_creates_profile():
-    result = make_personal_profile("headset", [1, 0, -1, 1, -1, 0, 2])
+    result = make_personal_profile("headset", [1, 0, -1, 1, -1])
     assert result.device_id == "headset" and result.source == "guided_calibration"
     assert len(result.graphic_gains) == 10
 
 
 def test_invalid_calibration_rejected():
     with pytest.raises(ValueError): make_personal_profile("headset", [0])
-    with pytest.raises(ValueError): make_personal_profile("headset", [0,0,0,0,0,0,4])
+    with pytest.raises(ValueError): make_personal_profile("headset", [0,0,0,0,3])
 
 
 def test_game_profile_explains_limit():

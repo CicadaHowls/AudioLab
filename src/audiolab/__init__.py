@@ -1,3 +1,4 @@
-"""AudioLab desktop equalizer."""
+﻿"""AudioLab desktop equalizer."""
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
+

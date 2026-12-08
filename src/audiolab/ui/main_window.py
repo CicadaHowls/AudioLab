@@ -1,10 +1,10 @@
-import json
+﻿import json
 import sys
 from copy import deepcopy
 from pathlib import Path
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
 from PySide6.QtCore import QTimer
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
     QFrame, QGroupBox, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QProgressDialog,
@@ -14,7 +14,7 @@ from audiolab.models.profile import EqualizerProfile, HEADPHONES, GRAPHIC_FREQUE
 from audiolab.services.storage import ProfileStore, config_path, load_app_settings, save_app_settings
 from audiolab.services.startup import is_startup_enabled, set_startup_enabled
 from audiolab import __version__
-from audiolab.services.calibration import QUESTIONS, RATING_OPTIONS, make_personal_profile, write_test_tone
+from audiolab.services.calibration import QUESTIONS, RATING_OPTIONS, make_personal_profile, write_reference_clip, write_test_tone
 from audiolab.services.game_profiles import make_game_profile
 from audiolab.services.presets import list_preset_names, make_preset_profile
 from audiolab.services.game_detection import find_running_game_profile, running_process_names
@@ -199,6 +199,13 @@ class AudioLabWindow(QMainWindow):
         target_row.addWidget(refresh_devices)
         target_row.addWidget(sound_settings)
         status_layout.addLayout(target_row)
+
+        diag_row = QHBoxLayout()
+        copy_diag = QPushButton("Copy diagnostics")
+        copy_diag.clicked.connect(self._copy_diagnostics)
+        diag_row.addWidget(copy_diag)
+        diag_row.addStretch(1)
+        status_layout.addLayout(diag_row)
         layout.addWidget(status_box)
 
         options = QGroupBox("Options")
@@ -238,6 +245,9 @@ class AudioLabWindow(QMainWindow):
         actions = QHBoxLayout()
         save = QPushButton("Save profile")
         save.clicked.connect(self.save_profile)
+        revert = QPushButton("Revert unsaved changes")
+        revert.setToolTip("Reload this profile from the last saved copy on this PC.")
+        revert.clicked.connect(self.revert_profile)
         export_profile = QPushButton("Export profile...")
         export_profile.setToolTip("Save this profile as a JSON file you can back up or share.")
         export_profile.clicked.connect(self.export_profile_json)
@@ -273,6 +283,7 @@ class AudioLabWindow(QMainWindow):
         self.game_timer.setInterval(3000)
         self.game_timer.timeout.connect(self._poll_game_profiles)
         self._setup_tray()
+        self._setup_shortcuts()
         self._refresh_apo_devices()
         if self.auto_game_switch.isChecked():
             self.game_timer.start()
@@ -395,6 +406,11 @@ class AudioLabWindow(QMainWindow):
                 return candidate
         return None
 
+    def _setup_shortcuts(self):
+        QShortcut(QKeySequence('Ctrl+B'), self, activated=self._toggle_bypass)
+        QShortcut(QKeySequence('Ctrl+S'), self, activated=self.save_profile)
+        QShortcut(QKeySequence('Ctrl+M'), self, activated=self._measure_apo_effect)
+
     def _setup_tray(self):
         self.tray = None
         icon_path = self._app_icon_path()
@@ -410,8 +426,12 @@ class AudioLabWindow(QMainWindow):
         show_action.triggered.connect(self._show_from_tray)
         apply_action = QAction("Apply to Equalizer APO", self)
         apply_action.triggered.connect(self.apply_to_apo)
+        self.tray_bypass_action = QAction("Bypass / Restore EQ", self)
+        self.tray_bypass_action.triggered.connect(self._toggle_bypass)
         refresh_action = QAction("Refresh APO status", self)
         refresh_action.triggered.connect(lambda: self._refresh_apo_status())
+        copy_diag_action = QAction("Copy diagnostics", self)
+        copy_diag_action.triggered.connect(self._copy_diagnostics)
         open_config_action = QAction("Open APO config folder", self)
         open_config_action.triggered.connect(self._open_apo_config)
         open_editor_action = QAction("Open APO Editor/Configurator", self)
@@ -420,7 +440,9 @@ class AudioLabWindow(QMainWindow):
         quit_action.triggered.connect(QApplication.instance().quit)
         menu.addAction(show_action)
         menu.addAction(apply_action)
+        menu.addAction(self.tray_bypass_action)
         menu.addAction(refresh_action)
+        menu.addAction(copy_diag_action)
         menu.addSeparator()
         menu.addAction(open_config_action)
         menu.addAction(open_editor_action)
@@ -463,7 +485,7 @@ class AudioLabWindow(QMainWindow):
             "captures the target endpoint's loopback, and compares quiet vs. loud EQ."
         )
 
-    def _show_diagnostics(self):
+    def _diagnostics_text(self) -> str:
         diag = diagnose_profile(self.profile)
         lines = [f"Target pattern: {diag['pattern']}", ""]
         for label, ok, detail in diag["checks"]:
@@ -484,13 +506,22 @@ class AudioLabWindow(QMainWindow):
             lines.append("")
             lines.append(f"[CHECK] Leftover measurement profile is still applied: {stale}")
             lines.append("        Click Apply to Equalizer APO to restore your saved profile.")
+        return "\n".join(lines), bool(diag["ok"])
+
+    def _show_diagnostics(self):
+        text, ok = self._diagnostics_text()
         msg = QMessageBox(self)
         msg.setWindowTitle("AudioLab diagnostics")
-        msg.setIcon(QMessageBox.Information if diag["ok"] else QMessageBox.Warning)
+        msg.setIcon(QMessageBox.Information if ok else QMessageBox.Warning)
         msg.setText("AudioLab connection checks")
-        msg.setDetailedText("\n".join(lines))
-        msg.setInformativeText("All checks passed." if diag["ok"] else "Some checks need attention. Open Details for steps.")
+        msg.setDetailedText(text)
+        msg.setInformativeText("All checks passed." if ok else "Some checks need attention. Open Details for steps.")
         msg.exec()
+
+    def _copy_diagnostics(self):
+        text, ok = self._diagnostics_text()
+        QApplication.clipboard().setText(text)
+        self._set_status_indicator("ready" if ok else "warn", "Diagnostics copied to clipboard.")
 
     def _toggle_ab_test(self):
         if self._ab_test_active:
@@ -1158,6 +1189,11 @@ class AudioLabWindow(QMainWindow):
         preamp_row.addWidget(zero_preamp)
         preamp_row.addStretch(1)
         layout.addLayout(preamp_row)
+        self.headroom_warning = QLabel("")
+        self.headroom_warning.setWordWrap(True)
+        self.headroom_warning.setStyleSheet("color: #8a5a00;")
+        layout.addWidget(self.headroom_warning)
+        self._update_headroom_warning()
         layout.addStretch(1)
         return page
 
@@ -1178,6 +1214,23 @@ class AudioLabWindow(QMainWindow):
         self.preamp_spin.blockSignals(True)
         self.preamp_spin.setValue(float(getattr(self.profile, "preamp_db", 0.0)))
         self.preamp_spin.blockSignals(False)
+        self._update_headroom_warning()
+
+    def _update_headroom_warning(self):
+        if not hasattr(self, "headroom_warning"):
+            return
+        peak = max([0.0] + [float(v) for v in self.profile.graphic_gains]
+                   + [float(b.gain_db) for b in self.profile.parametric_bands if b.enabled])
+        headroom = float(getattr(self.profile, "preamp_db", 0.0)) + peak
+        if headroom > 0.5:
+            self.headroom_warning.setText(
+                f"⚠ Boosts peak at +{peak:.1f} dB with preamp {self.profile.preamp_db:+.1f} dB. "
+                f"Consider Auto headroom ({-peak:.1f} dB) to avoid clipping.")
+        elif peak > 0 and getattr(self.profile, "preamp_db", 0.0) == 0.0:
+            self.headroom_warning.setText(
+                f"Tip: boosts peak at +{peak:.1f} dB. Use Auto headroom if you hear distortion.")
+        else:
+            self.headroom_warning.setText("")
 
     def _load_profile_into_ui(self, profile: EqualizerProfile, *, status: str | None = None):
         self.profile = profile
@@ -1200,12 +1253,14 @@ class AudioLabWindow(QMainWindow):
         self._sync_slider_labels()
         if hasattr(self, "response_graph"):
             self.response_graph.update()
+        self._update_headroom_warning()
         self._schedule_auto_apply("Quick EQ adjustment")
 
     def _preamp_changed(self, value):
         self.profile.preamp_db = float(value)
         if hasattr(self, "response_graph"):
             self.response_graph.update()
+        self._update_headroom_warning()
         self._schedule_auto_apply("Output gain changed")
 
     def _auto_headroom(self):
@@ -1224,6 +1279,7 @@ class AudioLabWindow(QMainWindow):
         self._sync_preamp_control()
         if hasattr(self, "response_graph"):
             self.response_graph.update()
+        self._update_headroom_warning()
         self._schedule_auto_apply("Reset to flat")
 
     def _advanced_page(self):
@@ -1274,30 +1330,57 @@ class AudioLabWindow(QMainWindow):
     def _tools_page(self):
         page = QWidget(); layout = QVBoxLayout(page)
 
-        personal = QGroupBox("Personalize EQ (guided, not a hearing test)")
+        personal = QGroupBox("Personalize EQ (guided listening)")
         p_layout = QVBoxLayout(personal)
         help_label = QLabel(
-            "1) Set comfortable volume. 2) Play -3/flat/+3 for each range. 3) Pick what sounds best. 4) Create and Save profile.\n"
-            "Tip: pick the device you want to tune in Windows before starting. Stop if a tone is uncomfortable."
+            "Answer a few listening questions to build a starting EQ. This is not a hearing test.\n\n"
+            "Best way: play a song you know well in Spotify/YouTube/your game at a comfortable volume, then answer below. "
+            "Use 'Play reference sample' if you want a built-in sample. Tone previews are optional and softer than before. "
+            "When you're done, click Create personal profile, then fine-tune with the sliders."
         )
         help_label.setWordWrap(True)
         p_layout.addWidget(help_label)
+
+        sample_row = QHBoxLayout()
+        play_sample = QPushButton("Play reference sample")
+        play_sample.setToolTip("Play a gentle built-in audio sample (not your own music). For best results, use your own music instead.")
+        play_sample.clicked.connect(self.play_reference_sample)
+        stop_sample = QPushButton("Stop sample")
+        stop_sample.clicked.connect(self.player.stop)
+        sample_row.addWidget(play_sample)
+        sample_row.addWidget(stop_sample)
+        sample_row.addStretch(1)
+        p_layout.addLayout(sample_row)
+
         self.ratings = []
         for question in QUESTIONS:
-            row = QHBoxLayout()
-            row.addWidget(QLabel(f"{question.label} ({question.frequency} Hz): {question.prompt}"), 2)
-            for gain, label in ((-3.0, "-3 dB"), (0.0, "Flat"), (3.0, "+3 dB")):
-                play = QPushButton(label)
-                play.setToolTip(f"Play {question.frequency} Hz at {label}")
-                play.clicked.connect(lambda checked=False, f=question.frequency, g=gain: self.play_tone(f, g))
-                row.addWidget(play)
+            box = QGroupBox(question.label)
+            row = QVBoxLayout(box)
+            prompt = QLabel(question.prompt)
+            prompt.setWordWrap(True)
+            prompt.setStyleSheet("font-weight: 600;")
+            row.addWidget(prompt)
+            detail = QLabel(question.help_text)
+            detail.setWordWrap(True)
+            detail.setStyleSheet("color: #555;")
+            row.addWidget(detail)
+            controls = QHBoxLayout()
             choice = QComboBox()
             for value, label in RATING_OPTIONS:
                 choice.addItem(label, value)
-            choice.setCurrentIndex(3)
-            row.addWidget(choice, 1)
-            p_layout.addLayout(row)
+            choice.setCurrentIndex(2)  # Sounds good
+            controls.addWidget(QLabel("Your answer:"))
+            controls.addWidget(choice, 1)
+            if question.frequency:
+                preview = QPushButton(f"Preview tone ({question.frequency} Hz)")
+                preview.setToolTip("Optional: play a short, gentle tone for this range. Use your own music when possible.")
+                preview.clicked.connect(lambda checked=False, f=question.frequency: self.play_tone(f, 0.0, seconds=1.4))
+                controls.addWidget(preview)
+            controls.addStretch(1)
+            row.addLayout(controls)
+            p_layout.addWidget(box)
             self.ratings.append(choice)
+
         make = QPushButton("Create personal profile")
         make.clicked.connect(self.create_personal)
         p_layout.addWidget(make)
@@ -1358,11 +1441,20 @@ class AudioLabWindow(QMainWindow):
     def play_tone(self, frequency, gain_db=0.0, seconds=2.0):
         tone_path = self.tone_dir / f"tone-{frequency}-{gain_db:g}-{seconds:g}s.wav"
         write_test_tone(tone_path, frequency, gain_db, seconds=seconds)
+        self._play_audio_file(tone_path)
+
+    def play_reference_sample(self):
+        sample_path = self.tone_dir / "reference-sample.wav"
+        if not sample_path.exists():
+            write_reference_clip(sample_path)
+        self._play_audio_file(sample_path)
+
+    def _play_audio_file(self, path: Path):
         target = self._target_audio_device()
         if target is not None:
             self.audio_output.setDevice(target)
         self.player.stop()
-        self.player.setSource(QUrl.fromLocalFile(str(tone_path)))
+        self.player.setSource(QUrl.fromLocalFile(str(path)))
         self.player.play()
 
     def _set_gain(self, index, value):
@@ -1371,6 +1463,7 @@ class AudioLabWindow(QMainWindow):
             self.slider_value_labels[index].setText(self._format_db(value))
         if hasattr(self, "response_graph"):
             self.response_graph.update()
+        self._update_headroom_warning()
         self._schedule_auto_apply("EQ changed")
 
     def _sync_native_bridge(self):
@@ -1471,6 +1564,16 @@ class AudioLabWindow(QMainWindow):
             self.bypass_btn.setText("Bypass EQ")
         self._load_profile_into_ui(replacement)
         self._set_status_indicator("warn", f"Deleted profile. Loaded '{replacement.name}' (not applied).")
+
+    def revert_profile(self):
+        saved = next((p for p in self.profiles if self._is_same_profile(p, self.profile)), None)
+        if saved is None:
+            QMessageBox.information(self, "No saved copy", "This profile has not been saved yet. Save it first, or make a new profile.")
+            return
+        self._bypass_restore_profile = None
+        if hasattr(self, "bypass_btn"):
+            self.bypass_btn.setText("Bypass EQ")
+        self._load_profile_into_ui(deepcopy(saved), status=f"Reverted to saved profile: {saved.name}")
 
     def create_personal(self):
         profile = make_personal_profile(self.device.currentData(), [c.currentData() for c in self.ratings])
@@ -1599,3 +1702,4 @@ def main():
     app = QApplication(sys.argv)
     window = AudioLabWindow(); window.show()
     sys.exit(app.exec())
+
