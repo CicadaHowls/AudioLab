@@ -1,6 +1,7 @@
 ﻿import json
 import sys
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
 from PySide6.QtCore import QTimer
@@ -418,6 +419,7 @@ class AudioLabWindow(QMainWindow):
             ("Measure APO effect", "Play a 1 kHz tone and capture loopback to measure PASS/FAIL.", self._measure_apo_effect),
             ("Measurement history", "Show saved measurement results for this PC.", self._show_measurement_history),
             ("Copy diagnostics", "Copy detailed diagnostics to the clipboard.", self._copy_diagnostics),
+            ("Export diagnostics report...", "Save diagnostics + status + recent measurements as a JSON report.", self._export_diagnostics_report),
             ("Refresh status", "Refresh Equalizer APO status and device information.", lambda: self._refresh_apo_status()),
         ):
             button = QPushButton(text)
@@ -487,23 +489,34 @@ class AudioLabWindow(QMainWindow):
         refresh_action.triggered.connect(lambda: self._refresh_apo_status())
         copy_diag_action = QAction("Copy diagnostics", self)
         copy_diag_action.triggered.connect(self._copy_diagnostics)
+        export_diag_action = QAction("Export diagnostics report...", self)
+        export_diag_action.triggered.connect(self._export_diagnostics_report)
+        open_sound_action = QAction("Open Windows sound settings", self)
+        open_sound_action.triggered.connect(self._open_sound_settings)
         open_config_action = QAction("Open APO config folder", self)
         open_config_action.triggered.connect(self._open_apo_config)
         open_editor_action = QAction("Open APO Editor/Configurator", self)
         open_editor_action.triggered.connect(self._open_apo_editor)
         quit_action = QAction("Quit", self)
         quit_action.triggered.connect(QApplication.instance().quit)
+
+        self.tray_profiles_menu = menu.addMenu("Profiles")
+        self.tray_presets_menu = menu.addMenu("Presets")
+        menu.addSeparator()
         menu.addAction(show_action)
         menu.addAction(apply_action)
         menu.addAction(self.tray_bypass_action)
         menu.addAction(refresh_action)
         menu.addAction(copy_diag_action)
+        menu.addAction(export_diag_action)
         menu.addSeparator()
+        menu.addAction(open_sound_action)
         menu.addAction(open_config_action)
         menu.addAction(open_editor_action)
         menu.addSeparator()
         menu.addAction(quit_action)
         self.tray.setContextMenu(menu)
+        menu.aboutToShow.connect(self._refresh_tray_profile_menu)
         self.tray.activated.connect(self._tray_activated)
         self.tray.show()
 
@@ -511,6 +524,49 @@ class AudioLabWindow(QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+
+    def _refresh_tray_profile_menu(self):
+        if not hasattr(self, "tray_profiles_menu"):
+            return
+        self.tray_profiles_menu.clear()
+        device_id = self.device.currentData() if hasattr(self, "device") else getattr(self.profile, "device_id", None)
+        profiles = [p for p in self.profiles if p.device_id == device_id]
+        if not profiles:
+            empty = self.tray_profiles_menu.addAction("No saved profiles for this device")
+            empty.setEnabled(False)
+        else:
+            for profile in profiles[:25]:
+                action = self.tray_profiles_menu.addAction(profile.name)
+                action.triggered.connect(lambda checked=False, p=profile: self._tray_apply_profile(p))
+        self.tray_profiles_menu.addSeparator()
+        save_action = self.tray_profiles_menu.addAction("Save current profile")
+        save_action.triggered.connect(self.save_profile)
+
+        self.tray_presets_menu.clear()
+        presets = list_presets_for_device(device_id)
+        if not presets:
+            empty = self.tray_presets_menu.addAction("No presets for this device")
+            empty.setEnabled(False)
+            return
+        for preset in presets[:25]:
+            action = self.tray_presets_menu.addAction(preset.name)
+            action.triggered.connect(lambda checked=False, p=preset: self._tray_apply_preset(p))
+
+    def _tray_apply_profile(self, profile):
+        self._bypass_restore_profile = None
+        if hasattr(self, "bypass_btn"):
+            self.bypass_btn.setText("Bypass EQ")
+        self._load_profile_into_ui(deepcopy(profile), status=f"Profile selected: {profile.name}")
+        self.apply_to_apo()
+
+    def _tray_apply_preset(self, preset):
+        profile = deepcopy(preset)
+        profile.apo_device_pattern = getattr(self.profile, "apo_device_pattern", "")
+        self._bypass_restore_profile = None
+        if hasattr(self, "bypass_btn"):
+            self.bypass_btn.setText("Bypass EQ")
+        self._load_profile_into_ui(profile, status=f"Preset loaded: {profile.name}")
+        self.apply_to_apo()
 
     def _tray_activated(self, reason):
         if reason == QSystemTrayIcon.Trigger:
@@ -578,6 +634,26 @@ class AudioLabWindow(QMainWindow):
         if hasattr(self, "diag_details"):
             self.diag_details.setPlainText(text)
         self._set_status_indicator("ready" if ok else "warn", "Diagnostics copied to clipboard.")
+
+    def _export_diagnostics_report(self):
+        text, ok = self._diagnostics_text()
+        report = {
+            "version": __version__,
+            "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "profile": self.profile.to_dict(),
+            "apo_status": {k: (str(v) if isinstance(v, Path) else v) for k, v in get_apo_status().items()},
+            "diagnostics_ok": ok,
+            "diagnostics_text": text,
+            "recent_measurements": [r.to_dict() for r in self._measurement_history[:10]],
+        }
+        default = Path(os.environ.get("APPDATA", Path.home())) / "AudioLab" / "audiolab-diagnostics.json"
+        selected, _ = QFileDialog.getSaveFileName(self, "Export diagnostics report", str(default), "JSON files (*.json)")
+        if not selected:
+            return
+        path = Path(selected)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        self._set_status_indicator("ready" if ok else "warn", f"Diagnostics report exported: {path}")
 
     def _toggle_ab_test(self):
         if self._ab_test_active:
@@ -1146,6 +1222,11 @@ class AudioLabWindow(QMainWindow):
         if not self.auto_game_switch.isChecked():
             self._refresh_game_profiles_status()
             return
+        # Don't fight active measurement/A/B/bypass flows.
+        if self._ab_test_active or (self._measure_worker is not None and self._measure_worker.isRunning()) or self._bypass_restore_profile is not None:
+            self.game_status.setText("Automatic game switching paused while A/B, measurement, or bypass is active.")
+            self._refresh_game_profiles_status()
+            return
         try:
             process_names = running_process_names()
         except (OSError, RuntimeError) as error:
@@ -1312,14 +1393,18 @@ class AudioLabWindow(QMainWindow):
             return
         peak = max([0.0] + [float(v) for v in self.profile.graphic_gains]
                    + [float(b.gain_db) for b in self.profile.parametric_bands if b.enabled])
-        headroom = float(getattr(self.profile, "preamp_db", 0.0)) + peak
+        preamp = float(getattr(self.profile, "preamp_db", 0.0))
+        headroom = preamp + peak
         if headroom > 0.5:
             self.headroom_warning.setText(
-                f"⚠ Boosts peak at +{peak:.1f} dB with preamp {self.profile.preamp_db:+.1f} dB. "
-                f"Consider Auto headroom ({-peak:.1f} dB) to avoid clipping.")
-        elif peak > 0 and getattr(self.profile, "preamp_db", 0.0) == 0.0:
+                f"⚠ Clipping risk: peak boost +{peak:.1f} dB with preamp {preamp:+.1f} dB (effective +{headroom:.1f} dB). "
+                f"Click Auto headroom ({-peak:.1f} dB).")
+        elif peak > 0 and preamp == 0.0:
             self.headroom_warning.setText(
-                f"Tip: boosts peak at +{peak:.1f} dB. Use Auto headroom if you hear distortion.")
+                f"Tip: boosts peak at +{peak:.1f} dB (preamp 0.0 dB). Use Auto headroom if you hear distortion.")
+        elif peak > 0:
+            self.headroom_warning.setText(
+                f"Headroom OK: peak boost +{peak:.1f} dB, preamp {preamp:+.1f} dB (effective {headroom:+.1f} dB).")
         else:
             self.headroom_warning.setText("")
 
