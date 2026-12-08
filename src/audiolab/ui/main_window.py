@@ -665,10 +665,11 @@ class AudioLabWindow(QMainWindow):
             return
         self._start_ab_test()
 
-    def _start_live_ab_test(self):
-        """Start A/B using the user's own music (no test tone)."""
+    def _toggle_live_ab_test(self):
+        """Start/stop live A/B using the user's own music (no test tone)."""
         if self._ab_test_active:
             self._stop_ab_test()
+            return
         self._start_ab_test(mode="live")
 
     def _start_ab_test(self, mode: str | None = None):
@@ -688,8 +689,10 @@ class AudioLabWindow(QMainWindow):
         self._ab_test_ticks = 0
         self._ab_test_active = True
         self.ab_test_btn.setText("Stop A/B test (restore)")
+        if hasattr(self, "live_ab_btn"):
+            self.live_ab_btn.setText("Stop live A/B (restore)")
         if self._ab_test_mode == "live":
-            self.ab_test_label.setText("A/B TEST ACTIVE (live): switching between YOUR EQ and FLAT every 5s while your own music plays. Click Stop to restore.")
+            self.ab_test_label.setText("A/B TEST ACTIVE (live): switching between YOUR EQ and FLAT every 5s while your own music plays. Click Stop/Live A/B again to restore.")
         else:
             self.ab_test_label.setText("A/B TEST ACTIVE: alternating QUIET and LOUD 1kHz EQ every 4s. Listen for a clear volume/tone change.")
         self._refresh_apo_status("A/B test active")
@@ -757,6 +760,8 @@ class AudioLabWindow(QMainWindow):
         self._ab_test_timer.stop()
         if not self._ab_test_active:
             self.ab_test_btn.setText("A/B test sound (obvious)")
+            if hasattr(self, "live_ab_btn"):
+                self.live_ab_btn.setText("Live A/B (your music)")
             self.ab_test_label.setText("")
             return
         restore = self._ab_test_restore_profile
@@ -764,6 +769,8 @@ class AudioLabWindow(QMainWindow):
         self._ab_test_restore_profile = None
         self._ab_test_state = "normal"
         self.ab_test_btn.setText("A/B test sound (obvious)")
+        if hasattr(self, "live_ab_btn"):
+            self.live_ab_btn.setText("Live A/B (your music)")
         self.ab_test_label.setText("")
         self.player.stop()
         if restore is None:
@@ -1564,11 +1571,11 @@ class AudioLabWindow(QMainWindow):
         action_row = QHBoxLayout()
         make = QPushButton("Create personal profile")
         make.clicked.connect(self.create_personal)
-        live_ab = QPushButton("Live A/B (your music)")
-        live_ab.setToolTip("Switch between your current EQ and flat while your own music plays.")
-        live_ab.clicked.connect(self._start_live_ab_test)
+        self.live_ab_btn = QPushButton("Live A/B (your music)")
+        self.live_ab_btn.setToolTip("Switch between your current EQ and flat while your own music plays. Click again to stop and restore.")
+        self.live_ab_btn.clicked.connect(self._toggle_live_ab_test)
         action_row.addWidget(make)
-        action_row.addWidget(live_ab)
+        action_row.addWidget(self.live_ab_btn)
         action_row.addStretch(1)
         p_layout.addLayout(action_row)
         layout.addWidget(personal)
@@ -1889,10 +1896,18 @@ class AudioLabWindow(QMainWindow):
         profile = make_game_profile(
             device_id, name, self.game_goal.currentData(),
             executable, base_profile)
+        profile.name = self._unique_profile_name(profile.name, device_id)
         self._bypass_restore_profile = None
         if hasattr(self, "bypass_btn"):
             self.bypass_btn.setText("Bypass EQ")
-        self._load_profile_into_ui(profile, status="Game profile created")
+        # Save immediately so it appears in profile lists / auto-switch.
+        self.profiles.append(deepcopy(profile))
+        self.store.save(self.profiles)
+        self._refresh_profile_choices(profile.name)
+        self._sync_native_bridge()
+        self._load_profile_into_ui(profile, status=f"Game profile created and saved: {profile.name}")
+        self._refresh_game_profiles_status()
+        self._schedule_auto_apply("Game profile created")
         self.stack.setCurrentIndex(0)
 
     def _pick_game_executable(self):
