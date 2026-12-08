@@ -602,7 +602,16 @@ class AudioLabWindow(QMainWindow):
 
     def _diagnostics_text(self) -> str:
         diag = diagnose_profile(self.profile)
-        lines = [f"Target pattern: {diag['pattern']}", ""]
+        peak = max([0.0] + [float(v) for v in self.profile.graphic_gains]
+                   + [float(b.gain_db) for b in self.profile.parametric_bands if b.enabled])
+        preamp = float(getattr(self.profile, "preamp_db", 0.0))
+        lines = [
+            f"Version: {__version__}",
+            f"Profile: {self.profile.name} ({self.profile.device_id})",
+            f"Target pattern: {diag['pattern']}",
+            f"Peak boost: +{peak:.1f} dB | Preamp: {preamp:+.1f} dB | Effective max: {peak + preamp:+.1f} dB",
+            "",
+        ]
         for label, ok, detail in diag["checks"]:
             mark = "OK" if ok else "CHECK"
             lines.append(f"[{mark}] {label}")
@@ -641,16 +650,20 @@ class AudioLabWindow(QMainWindow):
 
     def _export_diagnostics_report(self):
         text, ok = self._diagnostics_text()
+        status = {k: (str(v) if isinstance(v, Path) else v) for k, v in get_apo_status().items()}
         report = {
             "version": __version__,
             "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "profile": self.profile.to_dict(),
-            "apo_status": {k: (str(v) if isinstance(v, Path) else v) for k, v in get_apo_status().items()},
+            "apo_status": status,
+            "settings": self.settings,
+            "active_game_profile": self._active_game_profile.name if self._active_game_profile else None,
             "diagnostics_ok": ok,
             "diagnostics_text": text,
             "recent_measurements": [r.to_dict() for r in self._measurement_history[:10]],
         }
-        default = Path(os.environ.get("APPDATA", Path.home())) / "AudioLab" / "audiolab-diagnostics.json"
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        default = Path(os.environ.get("APPDATA", Path.home())) / "AudioLab" / f"audiolab-diagnostics-{stamp}.json"
         selected, _ = QFileDialog.getSaveFileName(self, "Export diagnostics report", str(default), "JSON files (*.json)")
         if not selected:
             return
@@ -1372,10 +1385,17 @@ class AudioLabWindow(QMainWindow):
         preamp_row.addWidget(zero_preamp)
         preamp_row.addStretch(1)
         layout.addLayout(preamp_row)
+        warning_row = QHBoxLayout()
         self.headroom_warning = QLabel("")
         self.headroom_warning.setWordWrap(True)
         self.headroom_warning.setStyleSheet("color: #8a5a00;")
-        layout.addWidget(self.headroom_warning)
+        self.apply_headroom_btn = QPushButton("Apply recommended headroom")
+        self.apply_headroom_btn.setToolTip("Set preamp to the suggested headroom value.")
+        self.apply_headroom_btn.clicked.connect(self._auto_headroom)
+        self.apply_headroom_btn.setVisible(False)
+        warning_row.addWidget(self.headroom_warning, 1)
+        warning_row.addWidget(self.apply_headroom_btn)
+        layout.addLayout(warning_row)
         self._update_headroom_warning()
         layout.addStretch(1)
         return page
@@ -1406,18 +1426,26 @@ class AudioLabWindow(QMainWindow):
                    + [float(b.gain_db) for b in self.profile.parametric_bands if b.enabled])
         preamp = float(getattr(self.profile, "preamp_db", 0.0))
         headroom = preamp + peak
+        recommended = -peak
+        show_apply = False
         if headroom > 0.5:
             self.headroom_warning.setText(
-                f"⚠ Clipping risk: peak boost +{peak:.1f} dB with preamp {preamp:+.1f} dB (effective +{headroom:.1f} dB). "
-                f"Click Auto headroom ({-peak:.1f} dB).")
+                f"Clipping risk: peak boost +{peak:.1f} dB with preamp {preamp:+.1f} dB (effective +{headroom:+.1f} dB). "
+                f"Recommended headroom: {recommended:.1f} dB.")
+            show_apply = abs(preamp - recommended) > 0.05
         elif peak > 0 and preamp == 0.0:
             self.headroom_warning.setText(
-                f"Tip: boosts peak at +{peak:.1f} dB (preamp 0.0 dB). Use Auto headroom if you hear distortion.")
+                f"Tip: boosts peak at +{peak:.1f} dB (preamp 0.0 dB). Apply headroom ({recommended:.1f} dB) if you hear distortion.")
+            show_apply = True
         elif peak > 0:
             self.headroom_warning.setText(
                 f"Headroom OK: peak boost +{peak:.1f} dB, preamp {preamp:+.1f} dB (effective {headroom:+.1f} dB).")
         else:
             self.headroom_warning.setText("")
+        if hasattr(self, "apply_headroom_btn"):
+            self.apply_headroom_btn.setVisible(show_apply)
+            if show_apply:
+                self.apply_headroom_btn.setText(f"Apply recommended headroom ({recommended:.1f} dB)")
 
     def _load_profile_into_ui(self, profile: EqualizerProfile, *, status: str | None = None):
         self.profile = profile
