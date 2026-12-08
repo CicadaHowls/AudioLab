@@ -537,6 +537,8 @@ class AudioLabWindow(QMainWindow):
         else:
             for profile in profiles[:25]:
                 action = self.tray_profiles_menu.addAction(profile.name)
+                action.setCheckable(True)
+                action.setChecked(self._is_same_profile(profile, self.profile))
                 action.triggered.connect(lambda checked=False, p=profile: self._tray_apply_profile(p))
         self.tray_profiles_menu.addSeparator()
         save_action = self.tray_profiles_menu.addAction("Save current profile")
@@ -550,6 +552,8 @@ class AudioLabWindow(QMainWindow):
             return
         for preset in presets[:25]:
             action = self.tray_presets_menu.addAction(preset.name)
+            action.setCheckable(True)
+            action.setChecked(self.profile.name == preset.name and self.profile.source == preset.source)
             action.triggered.connect(lambda checked=False, p=preset: self._tray_apply_preset(p))
 
     def _tray_apply_profile(self, profile):
