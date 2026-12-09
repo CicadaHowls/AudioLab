@@ -18,7 +18,7 @@ from audiolab import __version__
 from audiolab.services.calibration import QUESTIONS, RATING_OPTIONS, make_personal_profile, write_reference_clip, write_test_tone
 from audiolab.services.game_profiles import list_game_types, make_game_profile, recommend_for_executable, recommend_for_game_name
 from audiolab.services.installed_games import scan_installed_games
-from audiolab.services.presets import list_preset_names, make_preset_profile
+from audiolab.services.presets import list_preset_names, list_presets_for_device, make_preset_profile
 from audiolab.services.game_detection import find_running_game_profile, running_process_names
 from audiolab.integrations.equalizer_apo import (
     apply_profile_to_config, diagnose_profile, discover_apo_config, discover_apo_editor, export_config, get_apo_status,
@@ -1611,7 +1611,7 @@ class AudioLabWindow(QMainWindow):
             choice = QComboBox()
             for value, label in RATING_OPTIONS:
                 choice.addItem(label, value)
-            choice.setCurrentIndex(3)  # Sounds good
+            choice.setCurrentIndex(5)  # Sounds good (11-level scale)
             controls.addWidget(QLabel("Your answer:"))
             controls.addWidget(choice, 1)
             if question.frequency:
@@ -1636,12 +1636,13 @@ class AudioLabWindow(QMainWindow):
         p_layout.addLayout(action_row)
         layout.addWidget(personal)
 
-        presets_box = QGroupBox("Preset profiles (starter curves)")
+        presets_box = QGroupBox("Starter presets (not your saved personal profiles)")
         pr_layout = QHBoxLayout(presets_box)
-        pr_layout.addWidget(QLabel("Try a preset:"))
+        pr_layout.addWidget(QLabel("Load starter preset:"))
         self.preset_pick = QComboBox()
         self._refresh_preset_choices()
-        apply_preset = QPushButton("Load preset")
+        apply_preset = QPushButton("Load starter preset")
+        apply_preset.setToolTip("Loads a starter preset into the editor. It does NOT overwrite your saved profiles until you Save.")
         apply_preset.clicked.connect(self.apply_preset_profile)
         import_preset = QPushButton("Import AutoEQ...")
         import_preset.setToolTip("Import an AutoEQ GraphicEQ.txt or ParametricEQ.txt file for your headset.")

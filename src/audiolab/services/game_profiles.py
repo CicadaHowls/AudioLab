@@ -1,4 +1,4 @@
-﻿"""Transparent, editable starting curves selected by game/audio goal."""
+"""Transparent, editable starting curves selected by game/audio goal."""
 from copy import deepcopy
 from dataclasses import dataclass
 from audiolab.models.profile import EqualizerProfile
@@ -12,6 +12,8 @@ class GameRecommendation:
     exe_names: tuple[str, ...]
     goal: str
     note: str
+    gains: tuple[float, ...] | None = None  # optional established per-game 10-band offsets
+    preamp_db: float | None = None
 
 
 # Curated offline recommendations. These are transparent starting points, not "pro" tunings.
@@ -22,7 +24,9 @@ _GAME_CATALOG = (
         ("fortnite",),
         ("fortniteclient-win64-shipping.exe", "fortnitelauncher.exe"),
         "competitive",
-        "Fortnite (competitive): clearer footsteps/gun cues and restrained boom so builds/fights stay readable.",
+        "Fortnite (established starter): clearer footsteps/build/fight cues, less low-mid mud, controlled boom. Lower 4-8 kHz if it gets sharp.",
+        gains=(-1.5, -0.5, -1.0, -2.0, -1.5, 0.5, 2.0, 3.5, 2.5, 0.5),
+        preamp_db=-2.5,
     ),
     GameRecommendation(
         "world_of_warships",
@@ -30,15 +34,19 @@ _GAME_CATALOG = (
         ("world of warships", "wows"),
         ("worldofwarships64.exe", "worldofwarships.exe"),
         "cinematic",
-        "World of Warships: keep explosions/engine weight but add clarity for shell cues and UI/voice detail.",
+        "World of Warships (established starter): keeps shell/engine weight but adds mid/high clarity for incoming cues, voice and UI. Tame 2-4 kHz if too forward.",
+        gains=(3.0, 3.5, 1.5, 0.0, -0.5, 0.5, 1.5, 1.5, 0.5, -0.5),
+        preamp_db=-2.5,
     ),
     GameRecommendation(
         "metro",
         "Metro series",
-        ("metro", "metro exodus", "metro 2033", "metro last light"),
+        ("metro", "metro exodus", "metro 2033", "metro last light", "metro redux"),
         ("metroexodus.exe", "metro.exe", "metroll.exe", "metro2033.exe"),
         "immersive_fps",
-        "Metro series: preserve dark atmosphere and LFE impact, but lift cues/dialog so threats are easier to place.",
+        "Metro series (established starter): preserves dark atmosphere/LFE impact while lifting footsteps/dialog/cues. Reduce 8 kHz if hissy.",
+        gains=(2.0, 2.5, 1.0, -0.5, -1.0, 0.5, 1.5, 2.0, 1.0, 0.0),
+        preamp_db=-2.0,
     ),
 )
 
@@ -46,36 +54,43 @@ _TYPE_PRESETS = {
     "competitive": {
         "label": "Competitive FPS / footsteps",
         "gains": (1.0, 1.5, 0.5, -1.0, -1.5, 0.0, 1.5, 3.0, 2.0, 0.5),
+        "preamp_db": -2.0,
         "note": "Boosts footstep/cue detail and trims muddy low-mids. Can sound bright; lower 4-8 kHz if harsh.",
     },
     "cinematic": {
         "label": "Cinematic action / adventure",
         "gains": (2.0, 2.5, 1.0, 0.0, -0.5, 0.0, 0.5, 1.0, 1.5, 0.5),
+        "preamp_db": -1.5,
         "note": "More impact and body with a gentle detail lift. Good for single-player action.",
     },
     "open_world_rpg": {
         "label": "Open-world RPG / story immersion",
         "gains": (1.5, 2.0, 1.0, 0.0, -0.5, 0.0, 0.5, 1.0, 1.0, 0.5),
+        "preamp_db": -1.0,
         "note": "Keeps ambience/LFE weight while keeping voices and exploration cues clear.",
     },
     "immersive_fps": {
         "label": "Immersive FPS / survival (atmosphere + cues)",
         "gains": (1.5, 2.0, 0.5, -0.5, -1.0, 0.5, 1.5, 2.0, 1.5, 0.5),
+        "preamp_db": -1.5,
         "note": "Balances atmosphere/impact with directional cues and dialog clarity (good for Metro-like games).",
     },
     "horror": {
         "label": "Horror / tension",
         "gains": (1.0, 1.5, 0.5, -0.5, -1.0, 0.0, 1.0, 2.0, 2.5, 1.0),
+        "preamp_db": -1.5,
         "note": "Preserves rumble but lifts subtle cues and space. Reduce 8-16 kHz if hissy.",
     },
     "racing_sim": {
         "label": "Racing / sim",
         "gains": (2.0, 2.5, 1.0, -0.5, -1.0, 0.0, 0.5, 1.5, 1.0, 0.0),
+        "preamp_db": -1.5,
         "note": "Emphasizes engine/body and tire/road detail without over-sharpening highs.",
     },
     "balanced": {
         "label": "Balanced",
         "gains": (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        "preamp_db": 0.0,
         "note": "No tilt; use as a clean starting point.",
     },
 }
@@ -114,34 +129,50 @@ def recommend_for_executable(exe_name: str) -> GameRecommendation | None:
     return None
 
 
+def _curve_for(goal: str, rec: GameRecommendation | None) -> tuple[tuple[float, ...], float, str, str]:
+    goal = _ALIASES.get(goal, goal)
+    preset = _TYPE_PRESETS.get(goal, _TYPE_PRESETS["balanced"])
+    # Use an established per-game curve when the recommendation matches the selected goal.
+    if rec and rec.goal == goal and rec.gains is not None and len(rec.gains) == 10:
+        gains = tuple(float(x) for x in rec.gains)
+        preamp_db = float(rec.preamp_db if rec.preamp_db is not None else preset.get("preamp_db", 0.0))
+        note = rec.note + " " + preset["note"]
+        label = f"{preset['label']} (established: {rec.label})"
+        return gains, preamp_db, note, label
+    gains = tuple(float(x) for x in preset["gains"])
+    preamp_db = float(preset.get("preamp_db", 0.0))
+    note = preset["note"]
+    if rec:
+        suggested = _TYPE_PRESETS.get(rec.goal, preset)["label"]
+        note = f"Game match: {rec.label} (suggested: {suggested}). " + note
+    return gains, preamp_db, note, preset["label"]
+
+
 def make_game_profile(device_id: str, game_name: str, goal: str = "competitive",
                       game_executable: str = "",
                       base_profile: EqualizerProfile | None = None) -> EqualizerProfile:
     goal = _ALIASES.get(goal, goal)
     if goal not in _TYPE_PRESETS:
         raise ValueError(f"Unknown listening goal: {goal}")
-    preset = _TYPE_PRESETS[goal]
-    offsets = preset["gains"]
+
+    rec = recommend_for_game_name(game_name) or recommend_for_executable(game_executable)
+    offsets, suggested_preamp, note, label = _curve_for(goal, rec)
+
     if base_profile is None:
         gains = [float(x) for x in offsets]
-        preamp_db = 0.0
+        preamp_db = float(suggested_preamp)
         parametric_bands = []
         base_note = ""
     else:
         gains = [max(-12.0, min(12.0, float(base) + float(offset)))
                  for base, offset in zip(base_profile.graphic_gains, offsets)]
-        preamp_db = base_profile.preamp_db
+        # Keep user's base preamp if they already set one; otherwise use suggestion.
+        preamp_db = float(base_profile.preamp_db) if abs(float(base_profile.preamp_db)) > 0.01 else float(suggested_preamp)
         parametric_bands = deepcopy(base_profile.parametric_bands)
         base_note = f" Layered onto {base_profile.name}."
 
-    rec = recommend_for_game_name(game_name) or recommend_for_executable(game_executable)
-    note = preset["note"]
-    if rec and rec.goal == goal:
-        note = rec.note + " " + note
-    elif rec:
-        note = f"Game match: {rec.label} (suggested: { _TYPE_PRESETS.get(rec.goal, preset)['label'] }). " + note
     return EqualizerProfile(
-        f"{game_name} - {preset['label']}",
+        f"{game_name} - {label}",
         device_id,
         gains,
         parametric_bands=parametric_bands,

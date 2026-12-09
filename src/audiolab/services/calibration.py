@@ -84,13 +84,17 @@ QUESTIONS = (
 )
 
 RATING_OPTIONS = (
-    (-3, "Much less"),
-    (-2, "Less"),
-    (-1, "Slightly less"),
+    (-5, "Much less"),
+    (-4, "Less"),
+    (-3, "Moderately less"),
+    (-2, "Slightly less"),
+    (-1, "A little less"),
     (0, "Sounds good"),
-    (1, "Slightly more"),
-    (2, "More"),
-    (3, "Much more"),
+    (1, "A little more"),
+    (2, "Slightly more"),
+    (3, "Moderately more"),
+    (4, "More"),
+    (5, "Much more"),
 )
 
 
@@ -178,14 +182,14 @@ def write_reference_clip(path, seconds: float = 12.0, sample_rate: int = 48000,
 
 
 def _step(value: int) -> float:
-    """Convert a -3..+3 answer to a small dB step. Smaller than before for precision."""
-    return int(value) * 0.8
+    """Convert a -5..+5 answer to a small dB step. 11 levels give finer control."""
+    return int(value) * 0.45
 
 
 def make_personal_profile(device_id: str, ratings: list[int]) -> EqualizerProfile:
-    """Ratings span -3 (much less) to +3 (much more); returns a conservative starting curve."""
-    if len(ratings) != len(QUESTIONS) or any(not -3 <= int(v) <= 3 for v in ratings):
-        raise ValueError(f"Provide {len(QUESTIONS)} preference ratings from -3 through +3")
+    """Ratings span -5 (much less) to +5 (much more); returns a conservative starting curve."""
+    if len(ratings) != len(QUESTIONS) or any(not -5 <= int(v) <= 5 for v in ratings):
+        raise ValueError(f"Provide {len(QUESTIONS)} preference ratings from -5 through +5")
     sub_bass, bass_punch, warmth, vocals, presence, sibilance, treble, air, overall = [int(v) for v in ratings]
     # Map 9 intuitive answers to 10 graphic bands (31,62,125,250,500,1k,2k,4k,8k,16k Hz).
     # Each answer has a narrow primary effect and small neighboring influence.

@@ -17,7 +17,7 @@ def test_calibration_creates_profile():
 
 def test_invalid_calibration_rejected():
     with pytest.raises(ValueError): make_personal_profile("headset", [0])
-    with pytest.raises(ValueError): make_personal_profile("headset", [0,0,0,0,0,0,0,0,4])
+    with pytest.raises(ValueError): make_personal_profile("headset", [0,0,0,0,0,0,0,0,6])
 
 
 def test_game_profile_explains_limit():

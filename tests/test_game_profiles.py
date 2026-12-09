@@ -19,4 +19,5 @@ def test_recommendations_for_requested_games():
 def test_game_profile_note_mentions_game_recommendation():
     profile = make_game_profile("headset", "Fortnite", "competitive", "FortniteClient-Win64-Shipping.exe")
     assert "Fortnite" in profile.notes
+    assert "established starter" in profile.notes.lower()
     assert "not generated from live game audio" in profile.notes.lower()
