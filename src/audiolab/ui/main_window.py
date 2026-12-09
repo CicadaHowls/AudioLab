@@ -5,6 +5,8 @@ from datetime import datetime
 from pathlib import Path
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
 from PySide6.QtCore import QTimer
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
@@ -2053,6 +2055,28 @@ class AudioLabWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
-    window = AudioLabWindow(); window.show()
+    app.setQuitOnLastWindowClosed(False)
+
+    # Single-instance guard: focus existing window instead of spawning another tray icon.
+    server_name = "AudioLab.SingleInstance"
+    socket = QLocalSocket()
+    socket.connectToServer(server_name)
+    if socket.waitForConnected(250):
+        try:
+            socket.write(b"show")
+            socket.flush()
+            socket.waitForBytesWritten(250)
+        finally:
+            socket.disconnectFromServer()
+        return
+
+    QLocalServer.removeServer(server_name)
+    server = QLocalServer(app)
+    server.listen(server_name)
+
+    window = AudioLabWindow()
+    server.newConnection.connect(window._on_instance_connection)
+    window._instance_server = server
+    window.show()
     sys.exit(app.exec())
 
