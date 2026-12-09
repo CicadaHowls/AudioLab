@@ -6,7 +6,6 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
 from PySide6.QtCore import QTimer
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
@@ -522,10 +521,32 @@ class AudioLabWindow(QMainWindow):
         self.tray.activated.connect(self._tray_activated)
         self.tray.show()
 
-    def _show_from_tray(self):
+    def bring_to_front(self):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+        try:
+            self.setWindowState((self.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
+        except Exception:
+            pass
+
+    def _on_instance_connection(self):
+        server = getattr(self, "_instance_server", None)
+        if server is None:
+            return
+        while server.hasPendingConnections():
+            sock = server.nextPendingConnection()
+            if sock is None:
+                continue
+            self.bring_to_front()
+            try:
+                sock.disconnectFromServer()
+            except Exception:
+                pass
+            sock.deleteLater()
+
+    def _show_from_tray(self):
+        self.bring_to_front()
 
     def _refresh_tray_profile_menu(self):
         if not hasattr(self, "tray_profiles_menu"):
