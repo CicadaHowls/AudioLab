@@ -530,31 +530,47 @@ class AudioLabWindow(QMainWindow):
             return
         self.tray_profiles_menu.clear()
         device_id = self.device.currentData() if hasattr(self, "device") else getattr(self.profile, "device_id", None)
+        device_name = self.device.currentText() if hasattr(self, "device") else str(device_id)
+        header = self.tray_profiles_menu.addAction(f"Device: {device_name}")
+        header.setEnabled(False)
+        active = self.tray_profiles_menu.addAction(f"Active: {self.profile.name}")
+        active.setEnabled(False)
+        self.tray_profiles_menu.addSeparator()
         profiles = [p for p in self.profiles if p.device_id == device_id]
         if not profiles:
             empty = self.tray_profiles_menu.addAction("No saved profiles for this device")
             empty.setEnabled(False)
         else:
-            for profile in profiles[:25]:
+            shown = profiles[:25]
+            for profile in shown:
                 action = self.tray_profiles_menu.addAction(profile.name)
                 action.setCheckable(True)
                 action.setChecked(self._is_same_profile(profile, self.profile))
                 action.triggered.connect(lambda checked=False, p=profile: self._tray_apply_profile(p))
+            if len(profiles) > len(shown):
+                more = self.tray_profiles_menu.addAction(f"... {len(profiles) - len(shown)} more (use app Profiles list)")
+                more.setEnabled(False)
         self.tray_profiles_menu.addSeparator()
         save_action = self.tray_profiles_menu.addAction("Save current profile")
         save_action.triggered.connect(self.save_profile)
 
         self.tray_presets_menu.clear()
         presets = list_presets_for_device(device_id)
+        pheader = self.tray_presets_menu.addAction(f"Device: {device_name}")
+        pheader.setEnabled(False)
         if not presets:
             empty = self.tray_presets_menu.addAction("No presets for this device")
             empty.setEnabled(False)
             return
-        for preset in presets[:25]:
+        shown_presets = presets[:25]
+        for preset in shown_presets:
             action = self.tray_presets_menu.addAction(preset.name)
             action.setCheckable(True)
             action.setChecked(self.profile.name == preset.name and self.profile.source == preset.source)
             action.triggered.connect(lambda checked=False, p=preset: self._tray_apply_preset(p))
+        if len(presets) > len(shown_presets):
+            more = self.tray_presets_menu.addAction(f"... {len(presets) - len(shown_presets)} more")
+            more.setEnabled(False)
 
     def _tray_apply_profile(self, profile):
         self._bypass_restore_profile = None
@@ -779,7 +795,6 @@ class AudioLabWindow(QMainWindow):
             return
         restore = self._ab_test_restore_profile
         self._ab_test_active = False
-        self._ab_test_restore_profile = None
         self._ab_test_state = "normal"
         self.ab_test_btn.setText("A/B test sound (obvious)")
         if hasattr(self, "live_ab_btn"):
@@ -787,17 +802,25 @@ class AudioLabWindow(QMainWindow):
         self.ab_test_label.setText("")
         self.player.stop()
         if restore is None:
+            self._ab_test_restore_profile = None
             return
         config = discover_apo_config()
         if config is None:
-            QMessageBox.warning(self, "Could not restore", "Could not find Equalizer APO config to restore your profile.")
+            # Keep restore profile for manual recovery.
+            self._ab_test_restore_profile = restore
+            self._refresh_apo_status("A/B stopped but APO config not found; restore your profile")
+            QMessageBox.warning(self, "Could not restore", "Could not find Equalizer APO config to restore your profile. Click Apply to Equalizer APO after locating config.txt.")
             return
         try:
             apply_profile_to_config(restore, config)
             remember_config_path(config)
+            self._ab_test_restore_profile = None
             self._refresh_apo_status("A/B test restored")
         except Exception as error:
-            QMessageBox.warning(self, "Could not restore profile", f"A/B test ended but restore failed: {error}\n\nClick Apply to Equalizer APO to reapply your profile.")
+            # Keep restore profile for manual recovery.
+            self._ab_test_restore_profile = restore
+            self._refresh_apo_status("A/B stopped but restore failed")
+            QMessageBox.warning(self, "Could not restore profile", f"A/B test ended but restore failed: {error}\n\nYour previous profile was not restored. Click Apply to Equalizer APO to reapply it.")
 
     def _measure_apo_effect(self):
         if self._measure_worker is not None and self._measure_worker.isRunning():
@@ -870,6 +893,11 @@ class AudioLabWindow(QMainWindow):
 
     def _measurement_failed(self, message):
         self._close_measure_dialog()
+        # Measurement restores the user's profile in the worker, but if that restore
+        # failed the managed file may still contain a test profile. Warn loudly.
+        lowered = str(message).lower()
+        if "restore" in lowered or "failed to restore" in lowered:
+            self._set_status_indicator("warn", "Measurement failed and restore may not have completed. Click Apply to Equalizer APO.")
         QMessageBox.warning(self, "APO measurement failed", message)
 
     def _measurement_thread_done(self):
@@ -1108,7 +1136,7 @@ class AudioLabWindow(QMainWindow):
             text += " | include: missing"
         devices = [d.get("pattern", "") for d in list_windows_playback_devices()]
         if pattern and pattern.lower() != "all" and devices and not any(pattern.casefold() in str(d).casefold() or str(d).casefold() in pattern.casefold() for d in devices):
-            text += " | warning: target not seen in current playback devices"
+            text += " | warning: target not seen in current playback devices (plugged in/renamed?)"
             if level == "ready":
                 level = "warn"
         endpoint, endpoint_label = resolve_measurement_endpoint(self.profile)
@@ -1888,10 +1916,15 @@ class AudioLabWindow(QMainWindow):
         if rec:
             idx = self.game_goal.findData(rec.goal)
             if idx >= 0:
+                self.game_goal.blockSignals(True)
                 self.game_goal.setCurrentIndex(idx)
-            self.game_recommendation.setText(f"Recommendation for {rec.label}: {rec.note}")
+                self.game_goal.blockSignals(False)
+            self.game_recommendation.setText(
+                f"Recommendation for {rec.label}: {self.game_goal.currentText()}. {rec.note} "
+                f"Review the type, then click 'Create game profile' (explicit).")
         else:
-            self.game_recommendation.setText(f"Detected {game.name}. Pick the closest game type, then create the profile.")
+            self.game_recommendation.setText(
+                f"Detected {game.name}. Pick the closest game type, then click 'Create game profile'.")
 
     def _update_game_recommendation(self):
         if not hasattr(self, "game_recommendation"):
@@ -1984,12 +2017,13 @@ class AudioLabWindow(QMainWindow):
             if not selected:
                 return
             config_path = Path(selected)
+        pattern = resolve_device_pattern(self.profile)
         answer = QMessageBox.question(
             self, "Apply profile to Equalizer APO?",
-            f"AudioLab found this config:\n{config_path}\n\n"
-            "It will back up the file and replace only its own marked section. "
-            "Other APO settings will be preserved. The profile is scoped to the selected "
-            "headset using its Windows device name. Continue?",
+            f"AudioLab will update this config:\n{config_path}\n\n"
+            f"Target device pattern: {pattern}\n\n"
+            "It will back up config.txt and replace only AudioLab's own managed section/include. "
+            "Other APO settings are preserved. Continue?",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if answer != QMessageBox.Yes:
             return
@@ -2005,13 +2039,15 @@ class AudioLabWindow(QMainWindow):
             self._refresh_apo_status(f"Applied {self.profile.name}")
         except (OSError, UnicodeError, ValueError) as error:
             self._refresh_apo_status(f"Apply failed: {error}")
-            QMessageBox.critical(self, "Could not apply profile", str(error))
+            QMessageBox.critical(self, "Could not apply profile",
+                                 f"{error}\n\nYour APO config was not updated by this apply attempt. "
+                                 "If Windows denied access, restart AudioLab as administrator.")
             return
         QMessageBox.information(
             self, "Profile applied",
             f"AudioLab updated the APO config. Backup: {backup}\n\n"
-            "Equalizer APO should reload its main config when saved. If Windows denied access, "
-            "restart AudioLab with administrator access and try again.")
+            "Equalizer APO should reload its main config when saved. If you hear no change, click Measure APO effect "
+            "and confirm the target endpoint is the one you are listening on.")
 
 
 def main():
