@@ -1,5 +1,19 @@
 ﻿# Changelog
 
+## 0.8.1 - 2026-12-08 (bridge)
+
+Post-0.8.0 polish based on QA feedback.
+
+### Changed
+- Personalize is more granular (11-level answers with smaller steps) for finer, safer tuning.
+- Starter presets are labeled clearly as presets (not saved personal profiles); loading a preset does not overwrite saved profiles until Save.
+- Game starters reworked: established Fortnite / World of Warships / Metro series curves are explicit curated starting points with suggested preamp; genre presets also include suggested preamp.
+
+### Fixed
+- Hardened A/B/measurement restore handling and clearer apply/endpoint/missing-target warnings.
+- Tray profile/preset menus show active device/profile context and cap long lists.
+- Diagnostics export includes settings/active game/headroom details and timestamped filename.
+
 ## 0.8.0 - 2026-12-07 (bridge)
 
 Bridge release (Equalizer APO required). Focus: easier personal tuning, game-profile starters, and daily-use polish.

@@ -2,7 +2,7 @@
 
 AudioLab is a Windows desktop equalizer for headphones (starting with SteelSeries Arctis Nova 7 and Sennheiser MOMENTUM 5 Wireless). It uses its own floating-point DSP implementation and a PySide6 interface.
 
-**Current mode (v0.8.0 bridge):** system-wide EQ is applied through an **Equalizer APO** bridge (temporary). The long-term goal is a self-contained native Windows system-wide EQ with no Equalizer APO dependency.
+**Current mode (v0.8.1 bridge):** system-wide EQ is applied through an **Equalizer APO** bridge (temporary). The long-term goal is a self-contained native Windows system-wide EQ with no Equalizer APO dependency.
 
 ## What it does
 
