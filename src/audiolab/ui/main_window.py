@@ -25,6 +25,9 @@ from audiolab.services.game_profiles import list_game_types, make_game_profile, 
 from audiolab.services.installed_games import scan_installed_games
 from audiolab.services.presets import list_preset_names, list_presets_for_device, make_preset_profile
 from audiolab.services.game_detection import find_running_game_profile, running_process_names
+from audiolab.services.spotify_mpris import (
+    SpotifyMprisError, get_spotify_playback, select_spotify_profile, split_artists,
+)
 from audiolab.integrations.equalizer_apo import (
     apply_profile_to_config, diagnose_profile, discover_apo_config, discover_apo_editor, export_config, get_apo_status,
     list_windows_playback_devices, remember_config_path, resolve_device_pattern,
@@ -116,6 +119,8 @@ class AudioLabWindow(QMainWindow):
         self.tone_dir.mkdir(parents=True, exist_ok=True)
         self._return_profile = None
         self._active_game_profile = None
+        self._spotify_return_profile = None
+        self._active_spotify_profile = None
         self.audio_output = QAudioOutput(self)
         self.player = QMediaPlayer(self)
         self.player.setAudioOutput(self.audio_output)
@@ -259,6 +264,12 @@ class AudioLabWindow(QMainWindow):
             else "Match saved profiles to running game executable names and apply them through Equalizer APO.")
         self.auto_game_switch.setChecked(bool(self.settings.get("auto_switch_game_profiles", False)))
         self.auto_game_switch.toggled.connect(self._auto_game_switch_changed)
+        self.auto_spotify_switch = QCheckBox("Auto-switch EQ for Spotify")
+        self.auto_spotify_switch.setToolTip(
+            "While Spotify is playing, apply the profile tagged as the Spotify profile (or one whose "
+            "Spotify artists list matches the current artist) and restore the previous profile when it stops.")
+        self.auto_spotify_switch.setChecked(bool(self.settings.get("auto_switch_spotify", False)))
+        self.auto_spotify_switch.toggled.connect(self._auto_spotify_switch_changed)
         self.start_with_windows = QCheckBox("Start with Windows")
         self.start_with_windows.setToolTip("Create/remove a Startup shortcut so AudioLab opens when you sign in.")
         self.start_with_windows.setChecked(is_startup_enabled())
@@ -267,13 +278,17 @@ class AudioLabWindow(QMainWindow):
         self.native_bridge.setToolTip("Write the validated native-engine.json contract for the in-development native Windows engine.")
         self.native_bridge.setChecked(native_bridge_enabled(self.settings))
         self.native_bridge.toggled.connect(self._native_bridge_changed)
-        for w in (self.auto_apply_apo, self.auto_game_switch, self.start_with_windows, self.native_bridge):
+        for w in (self.auto_apply_apo, self.auto_game_switch, self.auto_spotify_switch,
+                  self.start_with_windows, self.native_bridge):
             options_row.addWidget(w)
         if self._pipewire:
             # Windows-only options: the engine itself autostarts as a systemd
             # user service, and the native-engine JSON contract is for Windows.
             self.start_with_windows.setVisible(False)
             self.native_bridge.setVisible(False)
+        else:
+            # Spotify switching reads MPRIS over the session D-Bus (Linux only).
+            self.auto_spotify_switch.setVisible(False)
         options_row.addStretch(1)
         layout.addWidget(options)
 
@@ -285,6 +300,12 @@ class AudioLabWindow(QMainWindow):
         self.game_profiles_status.setWordWrap(True)
         self.game_profiles_status.setStyleSheet("color:#555; padding-left:2px;")
         layout.addWidget(self.game_profiles_status)
+
+        self.spotify_status = QLabel("Automatic Spotify switching is off.")
+        self.spotify_status.setWordWrap(True)
+        self.spotify_status.setStyleSheet("color:#555; padding-left:2px;")
+        self.spotify_status.setVisible(self._pipewire)
+        layout.addWidget(self.spotify_status)
 
         layout.addWidget(self.stack, 1)
 
@@ -331,12 +352,18 @@ class AudioLabWindow(QMainWindow):
         self.game_timer = QTimer(self)
         self.game_timer.setInterval(3000)
         self.game_timer.timeout.connect(self._poll_game_profiles)
+        self.spotify_timer = QTimer(self)
+        self.spotify_timer.setInterval(3000)
+        self.spotify_timer.timeout.connect(self._poll_spotify_profile)
         self._setup_tray()
         self._setup_shortcuts()
         self._refresh_apo_devices()
         if self.auto_game_switch.isChecked():
             self.game_timer.start()
             self.game_status.setText("Watching for saved game profiles...")
+        if self._pipewire and self.auto_spotify_switch.isChecked():
+            self.spotify_timer.start()
+            self.spotify_status.setText("Watching Spotify playback...")
         self.status_timer = QTimer(self)
         self.status_timer.setInterval(5000)
         self.status_timer.timeout.connect(self._refresh_apo_status)
@@ -355,6 +382,8 @@ class AudioLabWindow(QMainWindow):
     def _device_changed(self, _index):
         self._return_profile = None
         self._active_game_profile = None
+        self._spotify_return_profile = None
+        self._active_spotify_profile = None
         self._bypass_restore_profile = None
         if hasattr(self, "bypass_btn"):
             self.bypass_btn.setText("Bypass EQ")
@@ -628,7 +657,40 @@ class AudioLabWindow(QMainWindow):
         row.addWidget(move_apps)
         row.addStretch(1)
         box_layout.addLayout(row)
+
+        spotify_box = QGroupBox("Spotify auto-switch profile tags")
+        spotify_layout = QVBoxLayout(spotify_box)
+        spotify_hint = QLabel(
+            "While Spotify plays, the profile tagged below is applied automatically; an artist match wins "
+            "over the plain Spotify tag. Tags belong to the current profile - click Save profile after changing them.")
+        spotify_hint.setWordWrap(True)
+        spotify_layout.addWidget(spotify_hint)
+        self.spotify_profile_check = QCheckBox("Use the current EQ profile while Spotify plays")
+        self.spotify_profile_check.toggled.connect(self._spotify_tag_changed)
+        spotify_layout.addWidget(self.spotify_profile_check)
+        self.spotify_artists_edit = QLineEdit()
+        self.spotify_artists_edit.setPlaceholderText("Artists for this profile (comma-separated, optional), e.g. The Weeknd, Daft Punk")
+        self.spotify_artists_edit.textEdited.connect(self._spotify_artists_changed)
+        spotify_layout.addWidget(self.spotify_artists_edit)
+        box_layout.addWidget(spotify_box)
+        self._sync_spotify_controls()
         return box
+
+    def _sync_spotify_controls(self):
+        if not hasattr(self, "spotify_profile_check"):
+            return
+        self.spotify_profile_check.blockSignals(True)
+        self.spotify_profile_check.setChecked(bool(getattr(self.profile, "spotify_profile", False)))
+        self.spotify_profile_check.blockSignals(False)
+        self.spotify_artists_edit.blockSignals(True)
+        self.spotify_artists_edit.setText(", ".join(getattr(self.profile, "spotify_artists", []) or []))
+        self.spotify_artists_edit.blockSignals(False)
+
+    def _spotify_tag_changed(self, checked):
+        self.profile.spotify_profile = bool(checked)
+
+    def _spotify_artists_changed(self, text):
+        self.profile.spotify_artists = split_artists(text)
 
     def _open_engine_folder(self):
         folder = pipewire_backend.engine_config_path().parent
@@ -790,6 +852,8 @@ class AudioLabWindow(QMainWindow):
             self.bypass_btn.setText("Bypass EQ")
         self._return_profile = None
         self._active_game_profile = None
+        self._spotify_return_profile = None
+        self._active_spotify_profile = None
         if hasattr(self, "preset_pick"):
             self._refresh_preset_choices()
         self._load_profile_into_ui(profile)
@@ -2355,7 +2419,112 @@ class AudioLabWindow(QMainWindow):
         self._activate_profile(matched, apply_to_apo=True)
         self._refresh_game_profiles_status(active=matched)
 
-    def _activate_profile(self, profile, apply_to_apo=False):
+    def _auto_spotify_switch_changed(self, enabled):
+        if not self._pipewire:
+            return
+        device_id = self.device.currentData()
+        tagged = any(
+            p.device_id == device_id and (getattr(p, "spotify_profile", False) or getattr(p, "spotify_artists", None))
+            for p in self.profiles
+        )
+        if enabled and not tagged:
+            QMessageBox.information(
+                self, "Tag a Spotify profile first",
+                "In Troubleshooting > AudioLab PipeWire engine, tick 'Use the current EQ profile while Spotify plays' "
+                "(and/or list artists) on a saved profile before enabling automatic Spotify switching.")
+            self.auto_spotify_switch.blockSignals(True)
+            self.auto_spotify_switch.setChecked(False)
+            self.auto_spotify_switch.blockSignals(False)
+            return
+        self.settings = load_app_settings()
+        self.settings["auto_switch_spotify"] = enabled
+        save_app_settings(self.settings)
+        if enabled:
+            self.spotify_timer.start()
+            self.spotify_status.setText("Watching Spotify playback...")
+            self._poll_spotify_profile()
+        else:
+            self.spotify_timer.stop()
+            if (self._active_spotify_profile is not None and self._spotify_return_profile is not None
+                    and self._active_game_profile is None):
+                self._activate_profile(self._spotify_return_profile, apply_to_apo=True, status_target="spotify")
+            self._active_spotify_profile = None
+            self._spotify_return_profile = None
+            self.spotify_status.setText("Automatic Spotify switching is off.")
+
+    def _poll_spotify_profile(self):
+        """Apply the Spotify-tagged / artist-mapped profile while Spotify plays."""
+        if not self._pipewire or not self.auto_spotify_switch.isChecked():
+            return
+        # Don't fight active measurement/A/B/bypass/device recovery flows.
+        if (self._ab_test_active or (self._measure_worker is not None and self._measure_worker.isRunning())
+                or self._bypass_restore_profile is not None or self._pw_recovering):
+            self.spotify_status.setText(
+                "Spotify switching paused while A/B, measurement, bypass or output-device recovery is active.")
+            return
+        # Context priority: an active game profile wins over Spotify.
+        if self._active_game_profile is not None:
+            self.spotify_status.setText(
+                f"Spotify switching paused while game profile '{self._active_game_profile.name}' is active.")
+            return
+        if not (self._last_pipewire_status or {}).get("running"):
+            self.spotify_status.setText("Spotify switching paused while the EQ engine is off.")
+            return
+        try:
+            playback = get_spotify_playback()
+        except SpotifyMprisError as error:
+            self.spotify_status.setText(f"Could not read Spotify playback: {error}")
+            return
+        if playback is None:
+            playback_text = "Spotify is not running."
+        elif playback.playing:
+            playback_text = (f"Spotify: {playback.title} - {playback.artist}" if playback.title and playback.artist
+                             else f"Spotify: {playback.title or playback.artist}" if (playback.title or playback.artist)
+                             else "Spotify is playing.")
+        else:
+            playback_text = f"Spotify {playback.status.lower()}."
+        matched = select_spotify_profile(self.profiles, playback, device_id=self.device.currentData())
+        if matched is None:
+            if self._active_spotify_profile is None:
+                if playback is not None and playback.playing:
+                    self.spotify_status.setText(
+                        f"{playback_text} No saved profile is tagged for Spotify on this headset.")
+                else:
+                    self.spotify_status.setText(playback_text)
+                return
+            if self._spotify_return_profile is not None:
+                self._activate_profile(self._spotify_return_profile, apply_to_apo=True, status_target="spotify")
+            self._active_spotify_profile = None
+            self._spotify_return_profile = None
+            if playback is not None and playback.playing:
+                self.spotify_status.setText(f"{playback_text} No saved profile is tagged for Spotify on this headset.")
+            else:
+                self.spotify_status.setText("Spotify stopped; restored the previous profile.")
+            return
+        if matched == self._active_spotify_profile:
+            # If something else changed the engine meanwhile, re-apply below.
+            if (self._last_pipewire_status or {}).get("profile") == matched.name:
+                self.spotify_status.setText(f"Active Spotify profile: {matched.name} | {playback_text}")
+                return
+        if self._active_spotify_profile is None:
+            current = self.profile
+            if getattr(current, "game_executable", "").strip():
+                current = next(
+                    (p for p in self.profiles
+                     if p.device_id == self.device.currentData() and not p.game_executable.strip()
+                     and not getattr(p, "spotify_profile", False) and not getattr(p, "spotify_artists", None)),
+                    EqualizerProfile("Default", self.device.currentData()))
+            self._spotify_return_profile = current
+        self._active_spotify_profile = matched
+        self._activate_profile(matched, apply_to_apo=True, status_target="spotify")
+        status = self._last_pipewire_status or {}
+        if status.get("running") and status.get("profile") == matched.name:
+            self.spotify_status.setText(f"Active Spotify profile: {matched.name} | {playback_text}")
+        else:
+            # Apply failed: forget the active match so the next poll retries.
+            self._active_spotify_profile = None
+
+    def _activate_profile(self, profile, apply_to_apo=False, status_target="game"):
         self.profile = profile
         self.profile_choice.blockSignals(True)
         index = next((i for i in range(self.profile_choice.count())
@@ -2367,6 +2536,7 @@ class AudioLabWindow(QMainWindow):
             slider.setValue(round(gain))
         self._sync_slider_labels()
         self._reload_band_rows()
+        self._sync_spotify_controls()
         if hasattr(self, "apo_target_pattern"):
             self.apo_target_pattern.setText(getattr(self.profile, "apo_device_pattern", ""))
             self._refresh_apo_devices()
@@ -2374,10 +2544,12 @@ class AudioLabWindow(QMainWindow):
             self._refresh_game_profiles_status(active=self._active_game_profile)
             return
         if self._pipewire:
+            label = self.spotify_status if status_target == "spotify" else self.game_status
+            label_name = "Active Spotify profile" if status_target == "spotify" else "Active game profile"
             if self._apply_pipewire(announce=False, profile=profile):
-                self.game_status.setText(f"Active game profile: {profile.name}")
+                label.setText(f"{label_name}: {profile.name}")
             else:
-                self.game_status.setText(f"Could not apply {profile.name} through PipeWire")
+                label.setText(f"Could not apply {profile.name} through PipeWire")
             self._refresh_game_profiles_status(active=self._active_game_profile)
             return
         config = discover_apo_config()
@@ -2531,6 +2703,7 @@ class AudioLabWindow(QMainWindow):
             slider.setValue(round(gain))
         self._sync_slider_labels()
         self._sync_preamp_control()
+        self._sync_spotify_controls()
         if hasattr(self, "apo_target_pattern"):
             self.apo_target_pattern.setText(getattr(profile, "apo_device_pattern", ""))
             self._refresh_apo_devices()

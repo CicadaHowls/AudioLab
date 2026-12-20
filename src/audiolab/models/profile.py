@@ -23,6 +23,10 @@ class EqualizerProfile:
     notes: str = ""
     game_executable: str = ""
     apo_device_pattern: str = ""
+    # Spotify auto-switch tags (Linux MPRIS): use this profile while Spotify
+    # plays, optionally only for the listed artists.
+    spotify_profile: bool = False
+    spotify_artists: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -30,6 +34,10 @@ class EqualizerProfile:
     @classmethod
     def from_dict(cls, data: dict) -> "EqualizerProfile":
         bands = [PeakingBand(**b) for b in data.get("parametric_bands", [])]
+        raw_artists = data.get("spotify_artists") or []
+        if isinstance(raw_artists, str):
+            raw_artists = raw_artists.split(",")
+        artists = [" ".join(str(a).split()) for a in raw_artists if str(a).strip()]
         return cls(
             name=str(data["name"]), device_id=str(data["device_id"]),
             graphic_gains=[float(v) for v in data.get("graphic_gains", [0.0] * 10)],
@@ -37,6 +45,8 @@ class EqualizerProfile:
             source=str(data.get("source", "manual")), notes=str(data.get("notes", "")),
             game_executable=str(data.get("game_executable", "")),
             apo_device_pattern=str(data.get("apo_device_pattern", "")),
+            spotify_profile=bool(data.get("spotify_profile", False)),
+            spotify_artists=artists,
         )
 
 

@@ -775,3 +775,255 @@ def test_window_loads_running_engine_profile_on_startup(qtbot, monkeypatch):
     assert window.profile_choice.currentText() == "Personal listening"
     assert window.device.currentData() == profile.device_id
     assert backend.applied == []  # opening the window does not re-apply the profile
+
+
+def _spotify(monkeypatch, playback):
+    """Make the UI read the given SpotifyPlayback (or exception) instead of D-Bus."""
+    calls = []
+
+    def fake():
+        calls.append(1)
+        if isinstance(playback, Exception):
+            raise playback
+        return playback
+
+    monkeypatch.setattr(main_window, "get_spotify_playback", fake)
+    return calls
+
+
+def _spotify_window(qtbot, monkeypatch, playback):
+    from audiolab.services.spotify_mpris import SpotifyPlayback
+
+    base = EqualizerProfile("Listening", "arctis_nova_7", [0.0] * 10)
+    tagged = EqualizerProfile("Spotify Chill", "arctis_nova_7", [1.0] * 10, spotify_profile=True)
+    mapped = EqualizerProfile("Daft Punk", "arctis_nova_7", [-1.0] * 10, spotify_artists=["Daft Punk"])
+    window, backend = _window(qtbot, monkeypatch, running_profile=base)
+    window.profiles = [base, tagged, mapped]
+    window._refresh_profile_choices(base.name)
+    calls = _spotify(monkeypatch, playback)
+    return window, backend, base, tagged, mapped, calls
+
+
+def test_spotify_auto_switch_requires_a_tagged_profile(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+    window.profiles = [EqualizerProfile("Listening", "arctis_nova_7", [0.0] * 10)]
+    window._refresh_profile_choices("Listening")
+
+    window.auto_spotify_switch.setChecked(True)
+
+    assert window.auto_spotify_switch.isChecked() is False
+    assert not window.spotify_timer.isActive()
+    assert "Automatic Spotify switching is off." in window.spotify_status.text()
+
+
+def test_spotify_switches_to_artist_profile_and_restores_when_paused(qtbot, monkeypatch):
+    from audiolab.services.spotify_mpris import SpotifyPlayback
+
+    playback = [SpotifyPlayback("Playing", ("Daft Punk", "The Weeknd"), "One More Time")]
+    window, backend, base, tagged, mapped, calls = _spotify_window(qtbot, monkeypatch, playback[0])
+
+    def dynamic():
+        calls.append(1)
+        return playback[0]
+
+    monkeypatch.setattr(main_window, "get_spotify_playback", dynamic)
+    window.auto_spotify_switch.setChecked(True)
+
+    assert window.spotify_timer.isActive()
+    assert window.profile == mapped
+    assert backend.applied[-1] is mapped
+    assert backend.apply_calls[-1].get("target_sink") == HARDWARE_SINK
+    assert "Active Spotify profile: Daft Punk" in window.spotify_status.text()
+    assert "One More Time" in window.spotify_status.text()
+
+    # Paused: restore the profile that was active before Spotify started.
+    playback[0] = SpotifyPlayback("Paused", ("Daft Punk",), "One More Time")
+    window._poll_spotify_profile()
+
+    assert window.profile == base
+    # Startup sync copies the running profile from state, so compare by value.
+    assert backend.applied[-1] == base
+    assert "Spotify stopped; restored the previous profile." in window.spotify_status.text()
+    window.spotify_timer.stop()
+
+
+def test_spotify_uses_plain_tag_when_artist_does_not_match(qtbot, monkeypatch):
+    from audiolab.services.spotify_mpris import SpotifyPlayback
+
+    window, backend, base, tagged, mapped, calls = _spotify_window(
+        qtbot, monkeypatch, SpotifyPlayback("Playing", ("Someone Else",), "Song"))
+
+    window.auto_spotify_switch.setChecked(True)
+
+    assert window.profile == tagged
+    assert backend.applied[-1] is tagged
+    assert "Active Spotify profile: Spotify Chill" in window.spotify_status.text()
+    window.spotify_timer.stop()
+
+
+def test_spotify_does_nothing_when_not_playing_or_not_running(qtbot, monkeypatch):
+    from audiolab.services.spotify_mpris import SpotifyPlayback
+
+    window, backend, base, tagged, mapped, calls = _spotify_window(
+        qtbot, monkeypatch, SpotifyPlayback("Paused", (), "Song"))
+    window.auto_spotify_switch.setChecked(True)
+    window._poll_spotify_profile()
+
+    assert window.profile == base
+    assert backend.applied == []
+    assert window.spotify_status.text() == "Spotify paused."
+
+    window._spotify_return_profile = None
+    calls_before = len(calls)
+    window.auto_spotify_switch.setChecked(False)
+    window.auto_spotify_switch.setChecked(True)
+    monkeypatch.setattr(main_window, "get_spotify_playback", lambda: None)
+    window._poll_spotify_profile()
+
+    assert backend.applied == []
+    assert window.spotify_status.text() == "Spotify is not running."
+    window.spotify_timer.stop()
+
+
+def test_spotify_switching_pauses_while_game_profile_is_active(qtbot, monkeypatch):
+    from audiolab.services.spotify_mpris import SpotifyPlayback
+
+    window, backend, base, tagged, mapped, calls = _spotify_window(
+        qtbot, monkeypatch, SpotifyPlayback("Playing", ("Daft Punk",), "One More Time"))
+    game = EqualizerProfile("Open World RPG", "arctis_nova_7", [2.0] * 10, game_executable="demo.exe")
+    window.profiles = [base, tagged, mapped, game]
+    window._refresh_profile_choices(base.name)
+    window.auto_spotify_switch.setChecked(True)
+    assert window.profile == mapped
+    window._active_spotify_profile = None
+
+    # A game profile takes priority: Spotify must not steal the engine.
+    window.auto_game_switch.blockSignals(True)
+    window.auto_game_switch.setChecked(True)
+    window.auto_game_switch.blockSignals(False)
+    window._active_game_profile = game
+    applied_before = len(backend.applied)
+    window._poll_spotify_profile()
+
+    assert len(backend.applied) == applied_before
+    assert "paused while game profile 'Open World RPG' is active" in window.spotify_status.text()
+
+    window._active_game_profile = None
+    window._poll_spotify_profile()
+    assert backend.applied[-1] is mapped
+    window.spotify_timer.stop()
+    window.game_timer.stop()
+
+
+def test_spotify_switching_pauses_during_ab_and_bypass(qtbot, monkeypatch):
+    from audiolab.services.spotify_mpris import SpotifyPlayback
+
+    window, backend, base, tagged, mapped, calls = _spotify_window(
+        qtbot, monkeypatch, SpotifyPlayback("Playing", ("Daft Punk",), "One More Time"))
+    window.auto_spotify_switch.setChecked(True)
+    window._active_spotify_profile = None
+    window.profile = base
+    backend.profile = base
+    window._refresh_pipewire_status()
+    applied_before = len(backend.applied)
+
+    window._ab_test_active = True
+    window._poll_spotify_profile()
+    assert len(backend.applied) == applied_before
+    assert "paused while A/B, measurement, bypass or output-device recovery is active" in window.spotify_status.text()
+    window._ab_test_active = False
+
+    backend.running = False
+    window._refresh_pipewire_status()
+    window._poll_spotify_profile()
+    assert len(backend.applied) == applied_before
+    assert "paused while the EQ engine is off" in window.spotify_status.text()
+    window.spotify_timer.stop()
+
+
+def test_spotify_apply_failure_is_reported_and_retried(qtbot, monkeypatch):
+    from audiolab.services.spotify_mpris import SpotifyPlayback
+
+    window, backend, base, tagged, mapped, calls = _spotify_window(
+        qtbot, monkeypatch, SpotifyPlayback("Playing", ("Daft Punk",), "One More Time"))
+    backend.fail = "engine exploded"
+    window.auto_spotify_switch.setChecked(True)
+
+    assert window._active_spotify_profile is None
+    assert "Could not apply Daft Punk through PipeWire" in window.spotify_status.text()
+
+    backend.fail = None
+    window._poll_spotify_profile()
+
+    assert window._active_spotify_profile is mapped
+    assert backend.applied[-1] is mapped
+    assert "Active Spotify profile: Daft Punk" in window.spotify_status.text()
+    window.spotify_timer.stop()
+
+
+def test_spotify_mpris_error_is_shown_without_changing_profile(qtbot, monkeypatch):
+    from audiolab.services.spotify_mpris import SpotifyMprisError, SpotifyPlayback
+
+    window, backend, base, tagged, mapped, calls = _spotify_window(
+        qtbot, monkeypatch, SpotifyPlayback("Playing", ("Daft Punk",), "One More Time"))
+    monkeypatch.setattr(main_window, "get_spotify_playback",
+                        lambda: (_ for _ in ()).throw(SpotifyMprisError("busctl is not installed")))
+    window.auto_spotify_switch.setChecked(True)
+
+    assert backend.applied == []
+    assert "Could not read Spotify playback: busctl is not installed" in window.spotify_status.text()
+    window.spotify_timer.stop()
+
+
+def test_turning_spotify_switching_off_restores_previous_profile(qtbot, monkeypatch):
+    from audiolab.services.spotify_mpris import SpotifyPlayback
+
+    window, backend, base, tagged, mapped, calls = _spotify_window(
+        qtbot, monkeypatch, SpotifyPlayback("Playing", ("Daft Punk",), "One More Time"))
+    window.auto_spotify_switch.setChecked(True)
+    assert window.profile == mapped
+
+    window.auto_spotify_switch.setChecked(False)
+
+    assert not window.spotify_timer.isActive()
+    assert window.profile == base
+    assert backend.applied[-1] == base
+    assert window._active_spotify_profile is None
+    assert window.spotify_status.text() == "Automatic Spotify switching is off."
+
+
+def test_spotify_profile_tag_controls_edit_current_profile(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+    profile = window.profile
+
+    window.spotify_profile_check.setChecked(True)
+    window.spotify_artists_edit.setText("The Weeknd, Daft Punk")
+    window._spotify_artists_changed(window.spotify_artists_edit.text())
+
+    assert profile.spotify_profile is True
+    assert profile.spotify_artists == ["The Weeknd", "Daft Punk"]
+
+    other = EqualizerProfile("Other", profile.device_id, [0.0] * 10, spotify_profile=False, spotify_artists=["X"])
+    window._load_profile_into_ui(other)
+    assert window.spotify_profile_check.isChecked() is False
+    assert window.spotify_artists_edit.text() == "X"
+
+    window._load_profile_into_ui(profile)
+    assert window.spotify_profile_check.isChecked() is True
+    assert window.spotify_artists_edit.text() == "The Weeknd, Daft Punk"
+
+
+def test_spotify_logs_into_engine_status_through_in_place_apply(qtbot, monkeypatch):
+    """The Spotify watcher reuses the same apply path (in place when the engine allows it)."""
+    from audiolab.services.spotify_mpris import SpotifyPlayback
+
+    window, backend, base, tagged, mapped, calls = _spotify_window(
+        qtbot, monkeypatch, SpotifyPlayback("Playing", ("Daft Punk",), "One More Time"))
+    backend.live_apply = True
+
+    window.auto_spotify_switch.setChecked(True)
+
+    assert backend.profile is mapped
+    assert "output: " + HARDWARE_SINK in window.apo_status.text()
+    assert window.profile_choice.currentText() == "Daft Punk"
+    window.spotify_timer.stop()

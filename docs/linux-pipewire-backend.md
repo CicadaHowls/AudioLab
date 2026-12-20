@@ -5,7 +5,7 @@ covered by tests; waiting for real-headset validation before EasyEffects is reti
 **Engine:** PipeWire `libpipewire-module-filter-chain` (no EasyEffects dependency, no root daemon).
 **Code:** [`src/audiolab/integrations/pipewire.py`](../src/audiolab/integrations/pipewire.py),
 [`src/audiolab/services/audio_backend.py`](../src/audiolab/services/audio_backend.py)
-**Tests:** [`tests/test_pipewire.py`](../tests/test_pipewire.py), [`tests/test_pipewire_ui.py`](../tests/test_pipewire_ui.py)
+**Tests:** [`tests/test_pipewire.py`](../tests/test_pipewire.py), [`tests/test_pipewire_ui.py`](../tests/test_pipewire_ui.py), [`tests/test_spotify_mpris.py`](../tests/test_spotify_mpris.py)
 
 ## What this backend does
 
@@ -275,6 +275,41 @@ Apply notes:
 - Windows-only controls are hidden on Linux: APO target pattern and files
   boxes, Start with Windows, native engine export, Export APO config.
 
+## Spotify profile switching (MPRIS)
+
+Linux only (`auto_switch_spotify` setting, "Auto-switch EQ for Spotify" in
+Options). Spotify is read over the session D-Bus MPRIS interface
+(`org.mpris.MediaPlayer2.spotify`, `PlaybackStatus` + `Metadata`) with
+`busctl --user --json=short get-property ...`; no playerctl, Python D-Bus
+module, network access or Spotify account is needed
+(`src/audiolab/services/spotify_mpris.py`).
+
+- **Profile tags:** each profile can carry a `spotify_profile: true` flag
+  ("Use the current EQ profile while Spotify plays") and/or a
+  `spotify_artists: ["..."]` list (comma-separated artist box). Both are set
+  in Troubleshooting > AudioLab PipeWire engine > "Spotify auto-switch profile
+  tags" for the current profile and are saved with it (so they are included in
+  profile export/import and `profiles.json`).
+- **Selection:** while Spotify is `Playing`, a profile whose artist list
+  matches the current artist(s) wins; otherwise the profile tagged
+  `spotify_profile` is used. Nothing is applied while Spotify is paused,
+  stopped, not running, or when no profile on the current headset is tagged.
+- **Watcher:** a 3 s timer polls `get_spotify_playback()` and
+  `select_spotify_profile()`. When the match changes it switches through the
+  same `_activate_profile()` → `_apply_pipewire()` path as game switching (in
+  place when the engine allows it); when Spotify stops (or no longer matches)
+  the profile that was active before is re-applied. Turning the option off
+  restores that profile and stops the timer.
+- **Priority:** game profile > Spotify profile > default. Spotify switching is
+  paused while a game profile is active, during A/B, measurement, bypass or
+  output-device recovery, and while the engine is off; `spotify_status` under
+  the Options row says why. A failed apply is forgotten and retried on the
+  next poll; MPRIS/`busctl` errors are shown in that line without touching
+  the engine.
+- Enabling the checkbox requires at least one saved profile on the current
+  headset with a Spotify tag or artist mapping (otherwise an information
+  dialog explains how to tag one).
+
 ## Python API
 
 ```python
@@ -338,9 +373,22 @@ For a flat profile while keeping the sink alive, pass
   game auto-switch, output picker (selection used at next Apply, moving the
   running engine immediately), dongle unplug/replug auto-recovery (including
   retry after a failed re-apply), Move-streams result reporting, in-place apply
-  message, startup sync with the running engine profile.
+  message, startup sync with the running engine profile, Spotify auto-switch
+  (checkbox needs a tagged profile, artist mapping wins over the plain tag and
+  restores when paused, plain-tag fallback, paused/not-running no-ops, pause
+  while a game profile is active or during A/B/bypass/engine-off, apply failure
+  retried, MPRIS error shown, turning it off restores, tag controls edit the
+  current profile and sync on profile change, Spotify switch goes through the
+  in-place apply path).
+- Unit tests: `tests/test_spotify_mpris.py` (14 tests) covers `busctl` JSON
+  parsing (playback status, metadata, missing fields), read-only MPRIS
+  queries via a fake `busctl` (metadata only fetched while Playing, missing
+  player → `None`, other errors raised, metadata failure still reports
+  playing), `select_spotify_profile` (artist mapping beats the plain tag,
+  tag fallback, artist case/spacing, paused/none, per-device), artist list
+  cleaning and profile round-trip/defaults of the Spotify fields.
 - Full suite on Linux (offscreen Qt, `AUDIOLAB_BACKEND=apo` for the Windows
-  tests): 162 passed. `tests/conftest.py` isolates `APPDATA`/`XDG_CONFIG_HOME`
+  tests): 187 passed. `tests/conftest.py` isolates `APPDATA`/`XDG_CONFIG_HOME`
   and stubs informational message boxes so headless runs never block.
 - Live smoke test on PipeWire 1.6.12 with a temporary null sink (default sink
   left untouched): profile preamp -6 dB + +6 dB peaking at 1 kHz, Q 1.
@@ -400,6 +448,15 @@ For a flat profile while keeping the sink alive, pass
   "Personal listening profile" with its slider values and -2.0 dB preamp, the
   Status line reports the engine running on the Arctis with AudioLab as default,
   and the "Move playing apps..." and "Measurement history" buttons are present.
+- Spotify MPRIS read-only live check: `get_spotify_playback()` read the real
+  Flatpak Spotify on the session bus (`status` Paused, no metadata fetched
+  while paused); the one saved profile has no Spotify tags so selection
+  returns nothing and nothing is applied. After restarting AudioLab, the new
+  "Auto-switch EQ for Spotify" checkbox (off by default), the status line
+  ("Automatic Spotify switching is off.") and the profile tag controls are
+  present and the engine was untouched. A live Spotify *playing* switch was
+  not triggered automatically during validation; the selection/watcher logic
+  is covered by the fake-MPRIS unit and UI tests.
 
 ## Not in this milestone / next steps
 
@@ -410,6 +467,9 @@ For a flat profile while keeping the sink alive, pass
   and loud phases (`verify` also plays the tone once per phase with no
   crossfade); normal Apply/profile changes update in place when the band layout
   is unchanged.
-- **Spotify integration** (MPRIS profile switching, optional genre lookup) is
-  planned next and is not part of this batch.
+- **Spotify genre lookup** (optional plan B on top of MPRIS artist/title:
+  map genre → profile through the Spotify Web API using a local config file
+  with the user's own developer app credentials, never stored in the repo).
+- **Word/region-aware Spotify title matching** is not done; artist matching is
+  exact (case/whitespace-insensitive) against Spotify's `xesam:artist` list.
 - **Formats other than stereo** (currently fixed 2-channel `FL FR`).
