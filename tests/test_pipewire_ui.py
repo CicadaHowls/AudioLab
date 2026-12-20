@@ -193,7 +193,7 @@ def test_window_uses_pipewire_backend_and_hides_windows_only_controls(qtbot, mon
 
 def test_apply_button_starts_engine_with_current_profile(qtbot, monkeypatch):
     window, backend = _window(qtbot, monkeypatch)
-    window.sliders[2].setValue(4)
+    window.sliders[2].setValue(40)
 
     window.apply_btn.click()
 
@@ -222,7 +222,7 @@ def test_apply_failure_keeps_profile_and_reports_error(qtbot, monkeypatch):
 def test_bypass_stops_engine_and_restore_reapplies_profile(qtbot, monkeypatch):
     window, backend = _window(qtbot, monkeypatch)
     window.profile.name = "Game"
-    window.sliders[0].setValue(5)
+    window.sliders[0].setValue(50)
     window.preamp_spin.setValue(-2.0)
     window.apply_btn.click()
     original = window.profile.graphic_gains[:]
@@ -264,7 +264,7 @@ def test_restore_failure_keeps_restore_button(qtbot, monkeypatch):
 def test_diagnostics_report_pipewire_state(qtbot, monkeypatch):
     window, backend = _window(qtbot, monkeypatch)
     window.profile.name = "Music"
-    window.sliders[1].setValue(3)
+    window.sliders[1].setValue(30)
 
     text, ok = window._diagnostics_text()
     assert ok is False
@@ -302,7 +302,7 @@ def test_diagnostics_flag_conflicting_smart_filter(qtbot, monkeypatch):
 def test_tone_ab_test_alternates_loud_and_quiet_tones_then_restores(qtbot, monkeypatch):
     window, backend = _window(qtbot, monkeypatch)
     window.profile.name = "Music"
-    window.sliders[2].setValue(4)
+    window.sliders[2].setValue(40)
     window.apply_btn.click()
 
     window._toggle_ab_test()
@@ -359,7 +359,7 @@ def test_tone_ab_test_finishes_after_all_rounds_and_restores(qtbot, monkeypatch)
 def test_live_ab_test_switches_music_in_place_without_restart(qtbot, monkeypatch):
     window, backend = _window(qtbot, monkeypatch)
     window.profile.name = "Music"
-    window.sliders[5].setValue(6)
+    window.sliders[5].setValue(60)
     window.apply_btn.click()
     applied_after_apply = len(backend.applied)
 
@@ -410,7 +410,7 @@ def test_live_ab_test_switches_music_in_place_without_restart(qtbot, monkeypatch
 def test_live_ab_test_falls_back_to_restarting_apply(qtbot, monkeypatch):
     window, backend = _window(qtbot, monkeypatch)
     window.profile.name = "Music"
-    window.sliders[5].setValue(6)
+    window.sliders[5].setValue(60)
     window.apply_btn.click()
     backend.live_fail = "pw-cli is not installed"
 
@@ -465,7 +465,7 @@ def test_apply_during_ab_test_replaces_the_test(qtbot, monkeypatch):
     window._toggle_ab_test()
     assert window._ab_test_active is True
 
-    window.sliders[0].setValue(3)
+    window.sliders[0].setValue(30)
     window.apply_btn.click()
 
     assert window._ab_test_active is False
@@ -582,7 +582,7 @@ def test_measured_check_needs_running_engine(qtbot, monkeypatch):
 def test_auto_apply_reapplies_through_pipewire(qtbot, monkeypatch):
     window, backend = _window(qtbot, monkeypatch)
     window.auto_apply_apo.setChecked(True)
-    window.sliders[3].setValue(-3)
+    window.sliders[3].setValue(-30)
 
     window._apply_pending_auto_apo()
 
@@ -752,7 +752,7 @@ def test_in_place_apply_is_reported_without_restart(qtbot, monkeypatch):
     window.apply_btn.click()
     backend.live_apply = True
 
-    window.sliders[1].setValue(3)
+    window.sliders[1].setValue(30)
     window.apply_btn.click()
 
     assert "Applied" in window.apo_status.text()
@@ -771,7 +771,7 @@ def test_window_loads_running_engine_profile_on_startup(qtbot, monkeypatch):
     assert window.profile.name == "Personal listening"
     assert window.profile.graphic_gains == profile.graphic_gains
     assert window.preamp_spin.value() == -2.0
-    assert window.sliders[0].value() == 2 and window.sliders[8].value() == -2
+    assert window.sliders[0].value() == 20 and window.sliders[8].value() == -20
     assert window.profile_choice.currentText() == "Personal listening"
     assert window.device.currentData() == profile.device_id
     assert backend.applied == []  # opening the window does not re-apply the profile
@@ -1027,3 +1027,27 @@ def test_spotify_logs_into_engine_status_through_in_place_apply(qtbot, monkeypat
     assert "output: " + HARDWARE_SINK in window.apo_status.text()
     assert window.profile_choice.currentText() == "Daft Punk"
     window.spotify_timer.stop()
+
+
+def test_band_sliders_use_tenth_db_steps_and_keep_fractional_gains(qtbot, monkeypatch):
+    profile = EqualizerProfile(
+        "Fine", main_window.HEADPHONES[0].id,
+        [1.5, 1.5, 0.5, 0.0, 0.0, -0.5, 0.3, 0.8, 1.2, 0.8], preamp_db=-1.0)
+    main_window.ProfileStore().save([profile])
+
+    window, backend = _window(qtbot, monkeypatch, running_profile=profile)
+
+    # Fractional gains load exactly into the sliders (0.1 dB per step) and no
+    # spurious auto-apply happens while the sliders are populated.
+    assert [s.value() for s in window.sliders] == [15, 15, 5, 0, 0, -5, 3, 8, 12, 8]
+    assert window.profile.graphic_gains == profile.graphic_gains
+    assert window.sliders[6].minimum() == -120 and window.sliders[6].maximum() == 120
+    assert backend.applied == []
+
+    window.sliders[6].setValue(35)
+    assert window.profile.graphic_gains[6] == 3.5
+    assert window.slider_value_labels[6].text() == "+3.5 dB"
+
+    window._nudge_bands([0], -1)
+    assert window.profile.graphic_gains[0] == 0.5
+    assert window.sliders[0].value() == 5

@@ -8,7 +8,7 @@ AudioLab is a Windows desktop equalizer for headphones (starting with SteelSerie
 
 ## What it does
 
-- **10-band graphic EQ** (+/-12 dB) with preamp/output gain, Auto headroom, clipping-risk warning, and Bypass/Restore.
+- **10-band graphic EQ** (+/-12 dB in 0.1 dB steps) with preamp/output gain, Auto headroom, clipping-risk warning, and Bypass/Restore.
 - **Advanced parametric EQ** (peaking bands) and a response graph.
 - **Guided Personalize flow (music-first, not a hearing test):** 9 plain-language questions (sub-bass, bass punch, warmth, vocals, presence, S/T harshness, treble detail, air, overall brightness) with 7-level answers. Creates a conservative starting profile you can fine-tune. Optional gentle tone previews and a built-in reference sample; **Live A/B (your music)** switches YOUR EQ vs flat while your own music plays.
 - **Game profile starter (transparent, no live game-audio analysis):** curated offline game/genre recommendations (Competitive FPS, Cinematic, Open-world RPG, Immersive FPS/survival, Horror, Racing/sim, Balanced). Built-in recommendations include **Fortnite**, **World of Warships**, and **Metro series**. Can scan installed Steam/Epic games (files/folders only) to prefill name/exe, or you can pick/browse an exe. Auto-switch is opt-in and matches process name only.

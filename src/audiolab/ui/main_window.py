@@ -54,6 +54,28 @@ from audiolab.integrations import pipewire as pipewire_backend
 from audiolab.ui.response_graph import ResponseGraph
 
 
+# The 10-band sliders are integer widgets; each step is 0.1 dB so fractional
+# profile gains (0.5, 0.3, ...) survive a round-trip and can be tuned precisely.
+GAIN_STEPS_PER_DB = 10
+GAIN_SLIDER_MIN = -12 * GAIN_STEPS_PER_DB
+GAIN_SLIDER_MAX = 12 * GAIN_STEPS_PER_DB
+
+
+def _gain_to_slider(gain: float) -> int:
+    return int(round(float(gain) * GAIN_STEPS_PER_DB))
+
+
+def _slider_to_gain(value: int) -> float:
+    return round(int(value) / GAIN_STEPS_PER_DB, 1)
+
+
+def _set_slider_gain(slider, gain: float) -> None:
+    """Show ``gain`` on a band slider without triggering its change handler."""
+    slider.blockSignals(True)
+    slider.setValue(_gain_to_slider(gain))
+    slider.blockSignals(False)
+
+
 class _ApoMeasurementWorker(QThread):
     progress = Signal(str, int)
     result_ready = Signal(object)
@@ -2007,7 +2029,7 @@ class AudioLabWindow(QMainWindow):
             self.profile = target
             self._refresh_profile_choices(target.name)
             for slider, gain in zip(self.sliders, target.graphic_gains):
-                slider.setValue(round(gain))
+                _set_slider_gain(slider, gain)
             self._sync_slider_labels()
             self._reload_band_rows()
         self._refresh_apo_status(f"Restored leftover measurement profile to {target.name}")
@@ -2533,7 +2555,7 @@ class AudioLabWindow(QMainWindow):
         if index >= 0:
             self.profile_choice.setCurrentIndex(index)
         for slider, gain in zip(self.sliders, profile.graphic_gains):
-            slider.setValue(round(gain))
+            _set_slider_gain(slider, gain)
         self._sync_slider_labels()
         self._reload_band_rows()
         self._sync_spotify_controls()
@@ -2595,8 +2617,10 @@ class AudioLabWindow(QMainWindow):
         for i, freq in enumerate(GRAPHIC_FREQUENCIES):
             col = QVBoxLayout()
             label = QLabel(f"{freq} Hz"); label.setAlignment(Qt.AlignCenter)
-            slider = QSlider(Qt.Vertical); slider.setRange(-12, 12)
-            slider.setValue(round(self.profile.graphic_gains[i]))
+            slider = QSlider(Qt.Vertical); slider.setRange(GAIN_SLIDER_MIN, GAIN_SLIDER_MAX)
+            slider.setSingleStep(1); slider.setPageStep(GAIN_STEPS_PER_DB)
+            slider.setToolTip("0.1 dB steps (Page Up / Page Down = 1 dB; mouse wheel = 0.1 dB)")
+            slider.setValue(_gain_to_slider(self.profile.graphic_gains[i]))
             slider.valueChanged.connect(lambda v, n=i: self._set_gain(n, v))
             value = QLabel(self._format_db(self.profile.graphic_gains[i])); value.setAlignment(Qt.AlignCenter)
             col.addWidget(label); col.addWidget(slider, 1); col.addWidget(value)
@@ -2700,7 +2724,7 @@ class AudioLabWindow(QMainWindow):
         self._refresh_profile_choices(profile.name)
         self._reload_band_rows()
         for slider, gain in zip(self.sliders, profile.graphic_gains):
-            slider.setValue(round(gain))
+            _set_slider_gain(slider, gain)
         self._sync_slider_labels()
         self._sync_preamp_control()
         self._sync_spotify_controls()
@@ -2713,7 +2737,7 @@ class AudioLabWindow(QMainWindow):
     def _nudge_bands(self, indexes, delta: float):
         for i in indexes:
             self.profile.graphic_gains[i] = max(-12.0, min(12.0, self.profile.graphic_gains[i] + delta))
-            self.sliders[i].setValue(round(self.profile.graphic_gains[i]))
+            _set_slider_gain(self.sliders[i], self.profile.graphic_gains[i])
         self._sync_slider_labels()
         if hasattr(self, "response_graph"):
             self.response_graph.update()
@@ -2951,9 +2975,10 @@ class AudioLabWindow(QMainWindow):
         self.player.play()
 
     def _set_gain(self, index, value):
-        self.profile.graphic_gains[index] = float(value)
+        gain = _slider_to_gain(value)
+        self.profile.graphic_gains[index] = gain
         if hasattr(self, "slider_value_labels") and index < len(self.slider_value_labels):
-            self.slider_value_labels[index].setText(self._format_db(value))
+            self.slider_value_labels[index].setText(self._format_db(gain))
         if hasattr(self, "response_graph"):
             self.response_graph.update()
         self._update_headroom_warning()

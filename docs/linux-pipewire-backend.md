@@ -458,6 +458,17 @@ For a flat profile while keeping the sink alive, pass
   not triggered automatically during validation; the selection/watcher logic
   is covered by the fake-MPRIS unit and UI tests.
 
+## Band slider precision (0.1 dB)
+
+The 10-band sliders are integer `QSlider`s with a range of -120..120, i.e. **0.1 dB
+per step** (`GAIN_STEPS_PER_DB = 10` in `ui/main_window.py`); `Page Up`/`Page Down`
+move 1 dB and the label shows one decimal (`+1.5 dB`). `_gain_to_slider()` /
+`_slider_to_gain()` convert between dB and slider units, and `_set_slider_gain()`
+blocks signals while a profile is loaded so fractional gains (0.5, 0.3, -0.2 ...)
+round-trip exactly and loading never triggers auto-apply. Before this the sliders
+were whole-dB steps, so a profile with half-dB gains was rounded in the window
+and the rounded values were written back on the next Apply/auto-apply.
+
 ## Not in this milestone / next steps
 
 - **Real-headset validation** on the Arctis Nova 7 (game/Discord/Spotify/browser,

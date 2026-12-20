@@ -13,7 +13,7 @@ def _window(qtbot, tmp_path, monkeypatch):
 
 def test_preamp_control_updates_profile_and_can_auto_headroom(qtbot, tmp_path, monkeypatch):
     window = _window(qtbot, tmp_path, monkeypatch)
-    window.sliders[2].setValue(6)
+    window.sliders[2].setValue(60)
     assert window.profile.graphic_gains[2] == 6.0
 
     window.preamp_spin.setValue(-3.5)
@@ -27,7 +27,7 @@ def test_preamp_control_updates_profile_and_can_auto_headroom(qtbot, tmp_path, m
 def test_bypass_toggles_and_restores_profile(qtbot, tmp_path, monkeypatch):
     window = _window(qtbot, tmp_path, monkeypatch)
     window.profile.name = "Music"
-    window.sliders[0].setValue(4)
+    window.sliders[0].setValue(40)
     window.preamp_spin.setValue(-2.0)
     original = window.profile.graphic_gains[:]
     original_preamp = window.profile.preamp_db
