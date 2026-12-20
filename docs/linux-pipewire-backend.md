@@ -59,7 +59,7 @@ unit follows `$XDG_CONFIG_HOME` (default `~/.config`):
 | File | Purpose |
 |---|---|
 | `pipewire/audiolab-eq.conf` | Complete generated config passed to `pipewire -c`. Overwritten on each apply. |
-| `pipewire/state.json` | PID (unit `MainPID` in service mode), mode, profile, previous default sink, output target, make-default flag, apply time. Removed on bypass and on failed apply. |
+| `pipewire/state.json` | PID (unit `MainPID` in service mode), mode, profile name and full `profile_dict` (the profile actually applied), previous default sink, output target, make-default flag, apply time. Removed on bypass and on failed apply. |
 | `pipewire/engine.log` | Engine output/errors (unit `StandardOutput`/`StandardError` append here in service mode). |
 | `systemd/user/audiolab-eq.service` | Generated systemd user unit (service mode only). |
 
@@ -173,18 +173,46 @@ Apply notes:
   a running EasyEffects sink (which can intercept the engine output), and
   recent engine log lines when the engine is down. "Export diagnostics
   report" writes `pipewire_status` instead of `apo_status`.
-- **A/B test sound (obvious)** applies a +12 dB @ 1 kHz test profile through
-  the engine and restores the saved profile on the next click (the PipeWire
-  engine cannot switch profiles without a restart, so there is no timed
-  alternation).
+- **Check audio is affected** writes the full diagnostics to **Status details**
+  (scrolled into view) and puts a one-line verdict in the always-visible Status
+  pill ("Audio check PASS: ..." or "Audio check NEEDS ATTENTION: <first failing
+  check> ..."). The verdict stays there until the next explicit action; the 5 s
+  status refresh no longer overwrites it.
+- **Measure effect (tone)** (main Status box and Troubleshooting) is the Linux
+  measured check: it applies a quiet (-12 dB @ 1 kHz) and a loud (+12 dB @
+  1 kHz) test profile through the running engine, plays a 1 kHz tone into
+  `audiolab.eq_input`, captures the output device's monitor with `pw-cat`,
+  measures the 1 kHz level with a Goertzel filter, and passes when loud − quiet
+  is at least 8 dB. The profile that was running (from the engine state) is
+  restored afterwards. The PASS/FAIL result appears in the Status pill, under
+  Status details (scrolled into view) and in a result dialog; failures (engine
+  stopped, EasyEffects conflict, missing device/tools, capture or restore
+  error) are reported the same way. CLI: `pipewire verify [fallback-profile.json]`.
+- **A/B test sound (obvious)** plays four 3 s 1 kHz tones through the engine,
+  alternating LOUD (+12 dB @ 1 kHz, preamp -3 dB) and QUIET (-12 dB @ 1 kHz)
+  test profiles; the tone is played with `pw-play --target audiolab.eq_input`
+  so it always goes through the engine. The test finishes and restores the
+  engine's previous profile automatically, or immediately when **Stop A/B
+  test** is clicked.
+- **Live A/B (your music)** (Personalize tab) alternates the running engine
+  between YOUR EQ and FLAT (no EQ) every 5 s while the user's music keeps
+  playing (up to 24 switches), then restores; clicking Stop restores
+  immediately.
+- Both A/B modes show their state in a **banner in the Status box** (visible on
+  every tab) and in the Status pill: current phase (loud/quiet or YOUR EQ/FLAT),
+  a live countdown for live mode, and the restore result. Clicking Apply or
+  Bypass during a test replaces the test. A/B requires the engine to be running
+  (it tells you to click Apply first otherwise) and restores the profile saved
+  in the engine state, so it stays correct even if the editor shows a different
+  profile.
 - **Auto-apply changes** re-applies the profile to the engine (debounced);
   it pauses during bypass and A/B. **Auto-switch game EQ** matches saved game
   profiles against running process names (on Linux read from `/proc`, so
   `game.exe` and extensionless names both work) and applies/restores them
   through the engine.
-- Windows-only controls are hidden on Linux: APO measure/history, APO target
-  pattern and files boxes, Start with Windows, native engine export, Export APO
-  config.
+- Windows-only controls are hidden on Linux: APO target pattern and files
+  boxes, Start with Windows, native engine export, Export APO config,
+  measurement history.
 
 ## Python API
 
@@ -197,13 +225,15 @@ from audiolab.integrations.pipewire import (
     get_pipewire_status,
     make_flat_profile,
     render_filter_chain,
+    verify_pipewire_effect,
 )
 
 status = apply_profile(profile)            # service mode when systemd --user works
 status = apply_profile(profile, use_service=False)  # direct child process
 config = render_filter_chain(profile)      # pure rendering, no side effects
-status = get_pipewire_status()             # includes mode/service_active/service_enabled/target_sink
+status = get_pipewire_status()             # includes mode/service_active/service_enabled/target_sink/profile_dict
 bypass_engine()                            # disable service + stop + restore previous default
+result = verify_pipewire_effect(profile)   # measured PASS/FAIL (plays quiet/loud 1 kHz tones; restores running profile)
 ```
 
 For a flat profile while keeping the sink alive, pass
@@ -211,18 +241,25 @@ For a flat profile while keeping the sink alive, pass
 
 ## Verification performed
 
-- Unit tests: `tests/test_pipewire.py` (22 tests) covers rendering, validation,
+- Unit tests: `tests/test_pipewire.py` (28 tests) covers rendering, validation,
   preamp math, target pinning, default-sink parsing, apply/reapply/bypass
   lifecycle, failure rollback, output-link verification (smart-filter
   interception and missing link), conflicting-filter diagnostics (EasyEffects),
-  missing-tool behavior, and the fake systemd service lifecycle
-  (enable/restart/disable, MainPID tracking, poststart rules).
-- UI tests: `tests/test_pipewire_ui.py` (10 tests) drives `AudioLabWindow` on
+  missing-tool behavior, the fake systemd service lifecycle
+  (enable/restart/disable, MainPID tracking, poststart rules), persisting the
+  applied `profile_dict` in engine state, Goertzel level measurement,
+  measurement-profile construction, and `verify_pipewire_effect` (PASS result,
+  quiet/loud/restore order, restore after capture failure, engine-stopped error).
+- UI tests: `tests/test_pipewire_ui.py` (21 tests) drives `AudioLabWindow` on
   the PipeWire backend with an in-memory engine: apply, apply failure, bypass +
   restore, restore failure, diagnostics (including the conflicting-filter
-  warning), A/B test, auto-apply, game auto-switch.
+  warning), tone A/B alternation and auto-finish, live A/B EQ/flat switching,
+  engine-profile restore, A/B requiring a running engine, Apply replacing a
+  test, auto-apply paused during A/B, diagnostics verdict in the Status box,
+  measured-check PASS/failure/engine-stopped flows, auto-apply, game
+  auto-switch.
 - Full suite on Linux (offscreen Qt, `AUDIOLAB_BACKEND=apo` for the Windows
-  tests): 117 passed. `tests/conftest.py` isolates `APPDATA`/`XDG_CONFIG_HOME`
+  tests): 134 passed. `tests/conftest.py` isolates `APPDATA`/`XDG_CONFIG_HOME`
   and stubs informational message boxes so headless runs never block.
 - Live smoke test on PipeWire 1.6.12 with a temporary null sink (default sink
   left untouched): profile preamp -6 dB + +6 dB peaking at 1 kHz, Q 1.
@@ -249,15 +286,25 @@ For a flat profile while keeping the sink alive, pass
   default. With EasyEffects stopped the target pin works; the link check now
   detects and rolls back this case. EasyEffects must be stopped before applying
   (and retired afterwards).
+- Measured check on the live service (Arctis Nova 7, "Personal listening
+  profile"): `pipewire verify` measured quiet -38.94 dBFS and loud -14.94 dBFS
+  at 1 kHz, a 24.0 dB difference (PASS, threshold 8 dB), and restored the
+  running profile.
+- A/B on the live service through the real UI code path: tone A/B ran rounds
+  1-4 (LOUD, QUIET, LOUD, QUIET) with the tone played into
+  `audiolab.eq_input`, restored "Personal listening profile" and kept AudioLab
+  as default; live A/B switched the engine to `[A/B YOUR EQ]` then
+  `[A/B FLAT]` and restored on Stop.
 
 ## Not in this milestone / next steps
 
 - **Real-headset validation** on the Arctis Nova 7 (game/Discord/Spotify/browser,
   bypass, USB hotplug, profile change while playing, logout/login restart),
   then retiring EasyEffects.
-- **Live profile updates** without restarting the filter-chain process.
+- **Live profile updates** without restarting the filter-chain process
+  (A/B and measured checks briefly restart the engine between phases).
 - **Device picker** for output targets in the UI (CLI `--target-sink` exists).
 - **Per-app routing / moving existing streams** to the AudioLab sink.
-- **Linux measurement/loopback diagnostics** to replace the Windows WASAPI
-  capture helper (and real-time A/B alternation without restarts).
+- **Measurement history** for the Linux measured check (Windows only today;
+  `verify` also throws the tone once per quiet/loud phase with no crossfade).
 - **Formats other than stereo** (currently fixed 2-channel `FL FR`).

@@ -618,3 +618,105 @@ def test_status_reports_missing_tools_gracefully(monkeypatch):
         "restored_default_sink": None,
         "available": False,
     }
+
+
+def test_goertzel_measures_sine_amplitude():
+    samples = [0.1 * math.sin(2 * math.pi * 1000 * i / 48000) for i in range(19200)]
+
+    assert pipewire._goertzel_amplitude(samples, 1000.0, 48000) == pytest.approx(0.1, rel=0.02)
+    assert pipewire._goertzel_amplitude(samples, 400.0, 48000) < 0.005
+
+
+def test_make_measurement_profile_sets_single_1k_band():
+    base = EqualizerProfile("Music", "arctis_nova_7", [1.0] * 10, preamp_db=-2.0)
+
+    quiet = pipewire.make_measurement_profile(base, -12.0, "measure quiet")
+    loud = pipewire.make_measurement_profile(base, 12.0, "measure loud")
+    index = pipewire.GRAPHIC_FREQUENCIES.index(1000)
+
+    assert quiet.name == "Music [measure quiet]"
+    assert quiet.graphic_gains[index] == -12.0
+    assert sum(1 for gain in quiet.graphic_gains if gain) == 1
+    assert loud.graphic_gains[index] == 12.0
+    assert quiet.preamp_db == pipewire.MEASURE_PREAMP_DB
+    assert loud.source == "pipewire_measurement"
+    assert base.graphic_gains == [1.0] * 10
+
+
+def test_apply_profile_saves_profile_dict_in_state(monkeypatch):
+    _install_fake_service(monkeypatch)
+    profile = EqualizerProfile("Music Pop", "arctis_nova_7", [1.0] * 5 + [0.0] * 5, preamp_db=-1.5)
+
+    status = pipewire.apply_profile(profile)
+
+    saved = json.loads(pipewire.engine_state_path().read_text())
+    assert saved["profile_dict"]["name"] == "Music Pop"
+    assert saved["profile_dict"]["graphic_gains"][0] == 1.0
+    assert saved["profile_dict"]["preamp_db"] == -1.5
+    assert status["profile_dict"]["name"] == "Music Pop"
+
+
+def test_verify_pipewire_effect_measures_quiet_loud_and_restores(monkeypatch):
+    _, hardware = _install_fake_service(monkeypatch)
+    original = EqualizerProfile("Personal", "arctis_nova_7", [0.0, 2.0] + [0.0] * 8, preamp_db=-2.0)
+    pipewire.apply_profile(original)
+    applied = []
+    real_apply = pipewire.apply_profile
+
+    def tracking_apply(profile, **kwargs):
+        applied.append(profile.name)
+        return real_apply(profile, **kwargs)
+
+    levels = iter([-44.0, -20.0])
+    captured = []
+    monkeypatch.setattr(pipewire, "apply_profile", tracking_apply)
+    monkeypatch.setattr(pipewire.shutil, "which", lambda tool: f"/usr/bin/{tool}")
+    monkeypatch.setattr(
+        pipewire, "_measure_tone_through_engine",
+        lambda target_sink, tone_path, raw_path: captured.append((target_sink, tone_path.name)) or next(levels),
+    )
+
+    result = pipewire.verify_pipewire_effect(EqualizerProfile("Fallback", "arctis_nova_7"))
+
+    assert result["passed"] is True
+    assert result["quiet_db"] == -44.0
+    assert result["loud_db"] == -20.0
+    assert result["difference_db"] == 24.0
+    assert result["threshold_db"] == pipewire.MEASURE_PASS_DIFFERENCE_DB
+    assert result["target_sink"] == hardware
+    assert result["profile"] == "Personal"
+    assert result["restored"] is True
+    assert applied == ["Personal [measure quiet]", "Personal [measure loud]", "Personal"]
+    assert captured == [(hardware, "verify-1000hz.wav"), (hardware, "verify-1000hz.wav")]
+    saved = json.loads(pipewire.engine_state_path().read_text())
+    assert saved["profile_dict"]["name"] == "Personal"
+    assert saved["profile_dict"]["preamp_db"] == -2.0
+    assert pipewire.get_pipewire_status()["running"] is True
+
+
+def test_verify_pipewire_effect_fails_when_engine_not_running(monkeypatch):
+    _install_fake_service(monkeypatch)
+    monkeypatch.setattr(pipewire.shutil, "which", lambda tool: f"/usr/bin/{tool}")
+
+    with pytest.raises(pipewire.PipeWireError, match="not running"):
+        pipewire.verify_pipewire_effect(EqualizerProfile("Fallback", "arctis_nova_7"))
+
+
+def test_verify_pipewire_effect_restores_after_capture_failure(monkeypatch):
+    _install_fake_service(monkeypatch)
+    original = EqualizerProfile("Personal", "arctis_nova_7", [0.0, 2.0] + [0.0] * 8, preamp_db=-2.0)
+    pipewire.apply_profile(original)
+    monkeypatch.setattr(pipewire.shutil, "which", lambda tool: f"/usr/bin/{tool}")
+
+    def broken_capture(target_sink, tone_path, raw_path):
+        raise pipewire.PipeWireError("the test tone could not be captured from the output device")
+
+    monkeypatch.setattr(pipewire, "_measure_tone_through_engine", broken_capture)
+
+    with pytest.raises(pipewire.PipeWireError, match="could not be captured"):
+        pipewire.verify_pipewire_effect(EqualizerProfile("Fallback", "arctis_nova_7"))
+
+    saved = json.loads(pipewire.engine_state_path().read_text())
+    assert saved["profile_dict"]["name"] == "Personal"
+    assert saved["preamp_db"] == -2.0
+    assert pipewire.get_pipewire_status()["running"] is True

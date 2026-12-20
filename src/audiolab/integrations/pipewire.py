@@ -13,6 +13,7 @@ used by the PySide6 UI, a headless CLI, or tests.
 from __future__ import annotations
 
 import argparse
+from array import array
 from datetime import datetime
 import json
 import math
@@ -22,11 +23,12 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
 from audiolab.models.native_contract import NativeEngineConfig
-from audiolab.models.profile import EqualizerProfile
+from audiolab.models.profile import EqualizerProfile, GRAPHIC_FREQUENCIES
 from audiolab.services.storage import config_path
 
 ENGINE_DESCRIPTION = "AudioLab Equalizer"
@@ -40,6 +42,15 @@ ENGINE_STOP_TIMEOUT = 3.0
 ENGINE_UNIT_NAME = "audiolab-eq.service"
 POSTSTART_WAIT_SECONDS = 5.0
 OUTPUT_LINK_TIMEOUT = 2.0
+TONE_HZ = 1000.0
+MEASURE_TONE_SECONDS = 2.0
+MEASURE_TONE_GAIN_DB = 3.0
+MEASURE_QUIET_GAIN_DB = -12.0
+MEASURE_LOUD_GAIN_DB = 12.0
+MEASURE_PREAMP_DB = -3.0
+MEASURE_PASS_DIFFERENCE_DB = 8.0
+MEASURE_RECORD_LEAD_SECONDS = 0.6
+MEASURE_RECORD_TAIL_SECONDS = 0.5
 
 
 class PipeWireError(RuntimeError):
@@ -892,6 +903,7 @@ def apply_profile(
         "config_path": str(config_path_file),
         "log_path": str(log_path),
         "profile": config.profile_name,
+        "profile_dict": profile.to_dict() if isinstance(profile, EqualizerProfile) else None,
         "device_id": config.device_id,
         "preamp_db": config.preamp_db,
         "active_bands": len(config.active_bands()),
@@ -1017,6 +1029,7 @@ def get_pipewire_status() -> dict[str, Any]:
         "state_path": str(engine_state_path()),
         "log_path": str(engine_log_path()),
         "profile": state.get("profile") if running else None,
+        "profile_dict": state.get("profile_dict") if running else None,
         "device_id": state.get("device_id") if running else None,
         "preamp_db": state.get("preamp_db") if running else None,
         "active_bands": state.get("active_bands") if running else None,
@@ -1136,6 +1149,203 @@ def diagnose_pipewire() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Measured verification
+# ---------------------------------------------------------------------------
+
+
+def make_measurement_profile(base: EqualizerProfile, gain_db: float, label: str) -> EqualizerProfile:
+    """Flat profile with a single 1 kHz band at ``gain_db`` (quiet/loud test)."""
+    profile = EqualizerProfile(
+        name=f"{base.name} [{label}]",
+        device_id=base.device_id,
+        graphic_gains=[0.0] * len(GRAPHIC_FREQUENCIES),
+        parametric_bands=[],
+        preamp_db=MEASURE_PREAMP_DB,
+        source="pipewire_measurement",
+        notes=base.notes,
+    )
+    index = min(range(len(GRAPHIC_FREQUENCIES)), key=lambda i: abs(GRAPHIC_FREQUENCIES[i] - TONE_HZ))
+    profile.graphic_gains[index] = float(gain_db)
+    return profile
+
+
+def _goertzel_amplitude(samples: list[float], frequency: float, sample_rate: int) -> float:
+    """Narrow-band amplitude of ``frequency`` in a real signal (Goertzel)."""
+    count = len(samples)
+    if count == 0:
+        return 0.0
+    k = round(frequency * count / sample_rate)
+    omega = 2.0 * math.pi * k / count
+    coeff = 2.0 * math.cos(omega)
+    s1 = 0.0
+    s2 = 0.0
+    for value in samples:
+        s0 = value + coeff * s1 - s2
+        s2 = s1
+        s1 = s0
+    power = max(0.0, s1 * s1 + s2 * s2 - coeff * s1 * s2)
+    return 2.0 * math.sqrt(power) / count
+
+
+def _measure_tone_through_engine(target_sink: str, tone_path: Path, raw_path: Path) -> float:
+    """Play the tone into AudioLab's sink, capture ``target_sink``'s monitor, return 1 kHz level in dBFS."""
+    if raw_path.exists():
+        raw_path.unlink()
+    record_command = [
+        "pw-cat", "--record", "--raw", "--target", target_sink,
+        "--format", "f32", "--rate", "48000", "--channels", "2",
+        "-P", "{ stream.capture.sink=true }", str(raw_path),
+    ]
+    with open(raw_path, "wb") as output, open(os.devnull, "wb") as devnull:
+        recorder = subprocess.Popen(record_command, stdout=output, stderr=devnull, env=_runtime_env())
+        try:
+            time.sleep(MEASURE_RECORD_LEAD_SECONDS)
+            try:
+                subprocess.run(
+                    ["pw-play", "--target", ENGINE_INPUT_NODE, str(tone_path)],
+                    stdout=devnull, stderr=devnull, timeout=15.0, env=_runtime_env(),
+                )
+            except subprocess.TimeoutExpired as error:
+                raise PipeWireError("playing the test tone timed out") from error
+            time.sleep(MEASURE_RECORD_TAIL_SECONDS)
+        finally:
+            recorder.terminate()
+            try:
+                recorder.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                recorder.kill()
+                recorder.wait(timeout=2.0)
+    samples = array("f")
+    with open(raw_path, "rb") as handle:
+        samples.frombytes(handle.read())
+    left = samples[0::2]  # stereo interleaved capture, left channel
+    frames = len(left)
+    block = 4800  # 0.1 s at 48 kHz
+    if frames < block * 2:
+        raise PipeWireError("the test tone could not be captured from the output device")
+    best_start = 0
+    best_energy = -1.0
+    for start in range(0, frames - block, block):
+        segment = left[start:start + block]
+        energy = 0.0
+        for value in segment:
+            energy += value * value
+        if energy > best_energy:
+            best_energy = energy
+            best_start = start
+    window = 19200  # 0.4 s analysis window around the loudest part of the tone
+    start = min(best_start + block, max(0, frames - window))
+    analysis = [float(value) for value in left[start:start + window]]
+    amplitude = _goertzel_amplitude(analysis, TONE_HZ, 48000)
+    if amplitude <= 0.0:
+        return -120.0
+    return 20.0 * math.log10(amplitude)
+
+
+def verify_pipewire_effect(
+    base_profile: EqualizerProfile,
+    *,
+    progress: Any = None,
+) -> dict[str, Any]:
+    """Measure that AudioLab's PipeWire engine actually changes audio reaching the device.
+
+    Applies a quiet (-12 dB @ 1 kHz) and a loud (+12 dB @ 1 kHz) test profile
+    through the running engine, plays a 1 kHz tone into AudioLab's sink and
+    captures the output device's monitor for each. A large level difference
+    proves the engine is in the signal path. The profile that was running is
+    restored afterwards (from the engine state, falling back to ``base_profile``).
+    """
+    _require_available()
+    missing = [tool for tool in ("pw-play", "pw-cat") if not shutil.which(tool)]
+    if missing:
+        raise PipeWireError("PipeWire playback/capture tools missing: " + ", ".join(missing))
+
+    def report(message: str, value: int) -> None:
+        if progress is not None:
+            try:
+                progress(message, value)
+            except Exception:
+                pass
+
+    status = get_pipewire_status()
+    if not status.get("running"):
+        raise PipeWireError(
+            "AudioLab's PipeWire engine is not running. Click 'Apply to PipeWire' first, then measure again."
+        )
+    conflicting = diagnose_pipewire().get("conflicting_filters") or []
+    if conflicting:
+        raise PipeWireError(
+            f"{', '.join(conflicting)} is running and may intercept AudioLab's engine output. "
+            "Quit EasyEffects before measuring."
+        )
+    target_sink = status.get("target_sink")
+    if not target_sink or target_sink == ENGINE_INPUT_NODE:
+        raise PipeWireError("AudioLab's engine has no hardware output target to measure.")
+    if _find_node(_pw_dump(), target_sink, "Audio/Sink") is None:
+        raise PipeWireError(f"Output device '{target_sink}' is not present in PipeWire.")
+
+    state = _load_state()
+    original: EqualizerProfile | None = None
+    if isinstance(state.get("profile_dict"), dict):
+        try:
+            original = EqualizerProfile.from_dict(state["profile_dict"])
+        except (KeyError, TypeError, ValueError):
+            original = None
+    if original is None:
+        original = EqualizerProfile.from_dict(base_profile.to_dict())
+
+    results: dict[str, float] = {}
+    failure: Exception | None = None
+    restore_error: str | None = None
+    report("Preparing measured check...", 5)
+    try:
+        with tempfile.TemporaryDirectory(prefix="audiolab-verify-") as directory:
+            tone_path = Path(directory) / "verify-1000hz.wav"
+            from audiolab.services.calibration import write_test_tone
+
+            write_test_tone(tone_path, int(TONE_HZ), MEASURE_TONE_GAIN_DB, seconds=MEASURE_TONE_SECONDS)
+            for label, gain, value in (
+                ("quiet", MEASURE_QUIET_GAIN_DB, 20),
+                ("loud", MEASURE_LOUD_GAIN_DB, 60),
+            ):
+                report(f"Applying {label} test profile ({gain:+.0f} dB @ 1 kHz)...", value - 10)
+                apply_profile(make_measurement_profile(original, gain, f"measure {label}"), target_sink=target_sink)
+                report(f"Playing a 1 kHz tone ({label}) and capturing the output device...", value)
+                results[label] = _measure_tone_through_engine(
+                    target_sink, tone_path, Path(directory) / f"capture-{label}.raw"
+                )
+    except Exception as error:
+        failure = error
+    finally:
+        report("Restoring your profile...", 90)
+        try:
+            apply_profile(original)
+        except Exception as error:
+            restore_error = str(error)
+    if restore_error:
+        raise PipeWireError(
+            f"Measured check finished but failed to restore your profile: {restore_error}"
+        )
+    if failure is not None:
+        if isinstance(failure, PipeWireError):
+            raise failure
+        raise PipeWireError(str(failure)) from failure
+    difference = results["loud"] - results["quiet"]
+    report("Done", 100)
+    return {
+        "ok": True,
+        "passed": difference >= MEASURE_PASS_DIFFERENCE_DB,
+        "quiet_db": round(results["quiet"], 2),
+        "loud_db": round(results["loud"], 2),
+        "difference_db": round(difference, 2),
+        "threshold_db": MEASURE_PASS_DIFFERENCE_DB,
+        "target_sink": target_sink,
+        "profile": original.name,
+        "restored": True,
+    }
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -1186,6 +1396,14 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("bypass", help="stop the engine and restore the previous default sink")
     sub.add_parser("poststart", help="systemd hook: restore AudioLab's default sink after a service start")
 
+    verify_parser = sub.add_parser(
+        "verify", help="play a 1 kHz tone and measure that the running engine changes it"
+    )
+    verify_parser.add_argument(
+        "profile", nargs="?",
+        help="fallback profile JSON to restore when the engine state has none (or - for stdin)",
+    )
+
     render_parser = sub.add_parser("render", help="print the generated PipeWire config without applying it")
     render_parser.add_argument("profile", help="exported AudioLab profile JSON (or - for stdin)")
     render_parser.add_argument("--profile-name", help="select a profile when the JSON file is a profiles list")
@@ -1212,6 +1430,14 @@ def main(argv: list[str] | None = None) -> int:
             _print_json(bypass_engine())
         elif args.command == "poststart":
             return poststart()
+        elif args.command == "verify":
+            fallback = _load_profile_file(args.profile) if args.profile else EqualizerProfile("Default", "unknown")
+            result = verify_pipewire_effect(
+                fallback,
+                progress=lambda message, value: print(f"[{value:3d}%] {message}", file=sys.stderr),
+            )
+            _print_json(result)
+            return 0 if result.get("passed") else 2
         elif args.command == "render":
             profile = _load_profile_file(args.profile, args.profile_name)
             sys.stdout.write(render_filter_chain(profile, target_sink=args.target_sink))

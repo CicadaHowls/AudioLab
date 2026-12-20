@@ -9,6 +9,45 @@ from audiolab.models.profile import EqualizerProfile
 HARDWARE_SINK = "alsa_output.usb-SteelSeries_Arctis_Nova_7-00.analog-stereo"
 
 
+class FakeSignal:
+    def __init__(self):
+        self.slots = []
+
+    def connect(self, slot):
+        self.slots.append(slot)
+
+    def emit(self, *args):
+        for slot in list(self.slots):
+            slot(*args)
+
+
+class FakeQProcess:
+    """Stands in for the pw-play QProcess used by the Linux tone A/B test."""
+
+    instances = []
+
+    def __init__(self, parent=None):
+        self.finished = FakeSignal()
+        self.errorOccurred = FakeSignal()
+        self.program = None
+        self.args = []
+        self.killed = False
+        FakeQProcess.instances.append(self)
+
+    def start(self, program, args):
+        self.program = program
+        self.args = list(args)
+
+    def kill(self):
+        self.killed = True
+
+    def waitForFinished(self, timeout=0):
+        return True
+
+    def deleteLater(self):
+        pass
+
+
 class FakePipeWire:
     """In-memory stand-in for the PipeWire engine module."""
 
@@ -36,6 +75,7 @@ class FakePipeWire:
             "state_path": "/home/user/.config/AudioLab/pipewire/state.json",
             "log_path": "/home/user/.config/AudioLab/pipewire/engine.log",
             "profile": self.profile.name if running and self.profile else None,
+            "profile_dict": self.profile.to_dict() if running and self.profile else None,
             "device_id": self.profile.device_id if running and self.profile else None,
             "preamp_db": self.profile.preamp_db if running and self.profile else None,
             "active_bands": 1 if running else None,
@@ -80,6 +120,8 @@ def _install_backend(monkeypatch, backend):
 
 def _window(qtbot, monkeypatch):
     monkeypatch.setenv("AUDIOLAB_BACKEND", "pipewire")
+    FakeQProcess.instances = []
+    monkeypatch.setattr(main_window, "QProcess", FakeQProcess)
     backend = FakePipeWire()
     _install_backend(monkeypatch, backend)
     window = main_window.AudioLabWindow()
@@ -91,7 +133,9 @@ def test_window_uses_pipewire_backend_and_hides_windows_only_controls(qtbot, mon
     window, backend = _window(qtbot, monkeypatch)
 
     assert window.apply_btn.text() == "Apply to PipeWire"
-    assert window.measure_btn.isHidden()
+    # Linux gets its own measured check (tone through the PipeWire engine).
+    assert not window.measure_btn.isHidden()
+    assert window.measure_btn.text() == "Measure effect (tone)"
     assert window.start_with_windows.isHidden()
     assert window.native_bridge.isHidden()
     assert "bypassed" in window.apo_status.text()
@@ -207,7 +251,7 @@ def test_diagnostics_flag_conflicting_smart_filter(qtbot, monkeypatch):
     assert "Quit EasyEffects" in text
 
 
-def test_ab_test_applies_obvious_profile_and_restores(qtbot, monkeypatch):
+def test_tone_ab_test_alternates_loud_and_quiet_tones_then_restores(qtbot, monkeypatch):
     window, backend = _window(qtbot, monkeypatch)
     window.profile.name = "Music"
     window.sliders[2].setValue(4)
@@ -217,14 +261,239 @@ def test_ab_test_applies_obvious_profile_and_restores(qtbot, monkeypatch):
 
     assert window._ab_test_active is True
     assert max(backend.applied[-1].graphic_gains) == 12.0
+    assert backend.applied[-1].name.endswith("[A/B LOUD]")
     assert window.ab_test_btn.text() == "Stop A/B test (restore)"
+    # The banner is in the always-visible Status box and names the current state.
+    assert not window.ab_banner.isHidden()
+    assert "LOUD (+12 dB @ 1 kHz)" in window.ab_banner.text()
+    assert "round 1 of" in window.ab_banner.text()
+    assert "A/B TEST RUNNING" in window.apo_status.text()
+    # A real tone is played into the AudioLab sink (pw-play --target audiolab.eq_input <wav>).
+    proc = FakeQProcess.instances[-1]
+    assert proc.program == "pw-play"
+    assert proc.args[:2] == ["--target", pipewire_backend.ENGINE_INPUT_NODE]
+    assert proc.args[2].endswith("ab-test-1000hz.wav")
 
+    # Tone 1 ends -> quiet round 2 is applied and another tone starts.
+    proc.finished.emit(0, None)
+    qtbot.waitUntil(lambda: len(backend.applied) >= 3, timeout=2000)
+    assert backend.applied[-1].name.endswith("[A/B QUIET]")
+    assert min(backend.applied[-1].graphic_gains) == -12.0
+    assert "QUIET (-12 dB @ 1 kHz)" in window.ab_banner.text()
+    assert "round 2 of" in window.ab_banner.text()
+
+    # Stopping mid-test restores the original profile and resets the UI.
     window._toggle_ab_test()
-
     assert window._ab_test_active is False
     assert backend.applied[-1].name == "Music"
     assert backend.applied[-1].graphic_gains[2] == 4.0
     assert window.ab_test_btn.text() == "A/B test sound (obvious)"
+    assert "A/B test ended" in window.ab_banner.text()
+    assert "A/B test" in window.apo_status.text() or "PipeWire EQ: running" in window.apo_status.text()
+
+
+def test_tone_ab_test_finishes_after_all_rounds_and_restores(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+    window.profile.name = "Music"
+    window.apply_btn.click()
+
+    window._toggle_ab_test()
+    for round_index in range(window.AB_TONE_ROUNDS):
+        proc = FakeQProcess.instances[-1]
+        proc.finished.emit(0, None)
+        if round_index < window.AB_TONE_ROUNDS - 1:
+            qtbot.waitUntil(lambda: FakeQProcess.instances[-1] is not proc, timeout=2000)
+    qtbot.waitUntil(lambda: not window._ab_test_active, timeout=2000)
+    assert backend.applied[-1].name == "Music"
+    assert window.ab_test_btn.text() == "A/B test sound (obvious)"
+
+
+def test_live_ab_test_switches_music_between_eq_and_flat(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+    window.profile.name = "Music"
+    window.sliders[5].setValue(6)
+    window.apply_btn.click()
+
+    window._toggle_live_ab_test()
+
+    assert window._ab_test_active is True
+    assert window.live_ab_btn.text() == "Stop live A/B (restore)"
+    assert backend.applied[-1].name.endswith("[A/B YOUR EQ]")
+    assert backend.applied[-1].graphic_gains[5] == 6.0
+    assert not window.ab_banner.isHidden()
+    assert "YOUR EQ" in window.ab_banner.text()
+    assert "switching to FLAT (no EQ)" in window.ab_banner.text()
+    assert "A/B TEST RUNNING" in window.apo_status.text()
+
+    # Next live step (what the 5 s timer calls) applies the flat profile.
+    window._ab_test_timer.stop()
+    window._pw_ab_live_step()
+    assert backend.applied[-1].name.endswith("[A/B FLAT]")
+    assert backend.applied[-1].graphic_gains == [0.0] * 10
+    assert backend.applied[-1].preamp_db == 0.0
+    assert "now playing your music with FLAT (no EQ)" in window.ab_banner.text()
+    assert "switching to YOUR EQ" in window.ab_banner.text()
+
+    # One more step goes back to the user's EQ.
+    window._ab_test_timer.stop()
+    window._pw_ab_live_step()
+    assert backend.applied[-1].name.endswith("[A/B YOUR EQ]")
+
+    window._toggle_live_ab_test()
+    assert window._ab_test_active is False
+    assert backend.applied[-1].name == "Music"
+    assert backend.applied[-1].graphic_gains[5] == 6.0
+    assert window.live_ab_btn.text() == "Live A/B (your music)"
+
+
+def test_ab_test_restores_engine_profile_even_if_editor_differs(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+    running = EqualizerProfile("Personal listening", "arctis_nova_7", [0.0, 1.0, 0.0, 0.0, 0.0, -0.5, -1.0, 0.0, 0.0, 0.0], preamp_db=-2.0)
+    backend.running = True
+    backend.profile = running
+    # Editor shows a different (flat "Default") profile.
+    window.profile = EqualizerProfile("Default", "arctis_nova_7")
+
+    window._toggle_ab_test()
+    assert window._ab_test_active is True
+    window._toggle_ab_test()
+
+    assert backend.applied[-1].name == "Personal listening"
+    assert backend.applied[-1].preamp_db == -2.0
+    assert backend.applied[-1].graphic_gains[1] == 1.0
+
+
+def test_ab_test_requires_running_engine(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+
+    window._toggle_ab_test()
+
+    assert window._ab_test_active is False
+    assert backend.applied == []
+    assert not window.ab_banner.isHidden()
+    assert "needs the EQ engine running" in window.ab_banner.text()
+    assert "needs the EQ engine running" in window.apo_status.text()
+
+
+def test_apply_during_ab_test_replaces_the_test(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+    window.profile.name = "Music"
+    window.apply_btn.click()
+    window._toggle_ab_test()
+    assert window._ab_test_active is True
+
+    window.sliders[0].setValue(3)
+    window.apply_btn.click()
+
+    assert window._ab_test_active is False
+    assert window.ab_test_btn.text() == "A/B test sound (obvious)"
+    assert window.ab_banner.isHidden()
+    assert backend.applied[-1].name == "Music"
+    assert backend.applied[-1].graphic_gains[0] == 3.0
+
+
+def test_auto_apply_is_paused_during_ab_test(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+    window.profile.name = "Music"
+    window.apply_btn.click()
+    window._toggle_live_ab_test()
+    applied_before = len(backend.applied)
+
+    window._apply_pending_auto_apo()
+
+    assert len(backend.applied) == applied_before
+    assert "Auto-apply paused" in window.apo_status.text()
+
+    window._toggle_live_ab_test()
+
+
+def test_show_diagnostics_puts_verdict_in_status_box(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+    window.apply_btn.click()
+
+    window._show_diagnostics()
+
+    assert window.stack.currentIndex() == 3
+    assert "Engine: running" in window.diag_details.toPlainText()
+    assert "Audio check PASS" in window.apo_status.text()
+    assert window._status_sticky is not None
+    # The 5 s periodic refresh keeps the verdict instead of hiding it.
+    window._refresh_pipewire_status()
+    assert "Audio check PASS" in window.apo_status.text()
+
+    # An explicit action clears the sticky verdict.
+    window._refresh_pipewire_status("Applied Music")
+    assert "Applied Music" in window.apo_status.text()
+
+
+def test_show_diagnostics_summarises_first_failing_check(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+
+    window._show_diagnostics()
+
+    assert window.stack.currentIndex() == 3
+    assert "Audio check NEEDS ATTENTION" in window.apo_status.text()
+    assert "EQ engine is not running" in window.apo_status.text()
+    assert "EQ engine is not running" in window.diag_details.toPlainText()
+
+
+def test_measured_check_on_linux_reports_pass_and_shows_result(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+    window.apply_btn.click()
+    calls = []
+
+    def fake_verify(profile, progress=None):
+        calls.append(profile.name)
+        if progress:
+            progress("Measuring...", 50)
+        return {
+            "ok": True, "passed": True, "quiet_db": -45.0, "loud_db": -21.0,
+            "difference_db": 24.0, "threshold_db": 8.0, "target_sink": HARDWARE_SINK,
+            "profile": "Music", "restored": True,
+        }
+
+    monkeypatch.setattr(pipewire_backend, "verify_pipewire_effect", fake_verify)
+
+    window.measure_btn.click()
+    qtbot.waitUntil(lambda: window._measure_worker is None, timeout=3000)
+
+    assert calls == ["Default"]
+    assert window.stack.currentIndex() == 3
+    text = window.diag_details.toPlainText()
+    assert text.startswith("Measured check (PipeWire engine): PASS")
+    assert "Difference: 24.0 dB" in text
+    assert "PASS" in window.apo_status.text() and "24.0 dB" in window.apo_status.text()
+    assert window._status_sticky is not None
+    assert window.measure_btn.isEnabled()
+
+
+def test_measured_check_failure_is_reported(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+    window.apply_btn.click()
+
+    def fake_verify(profile, progress=None):
+        raise pipewire_backend.PipeWireError("AudioLab's PipeWire engine is not running")
+
+    monkeypatch.setattr(pipewire_backend, "verify_pipewire_effect", fake_verify)
+
+    window.measure_btn.click()
+    qtbot.waitUntil(lambda: window._measure_worker is None, timeout=3000)
+
+    assert "Measured check failed" in window.diag_details.toPlainText()
+    assert "Measured check failed" in window.apo_status.text()
+    assert window.stack.currentIndex() == 3
+
+
+def test_measured_check_needs_running_engine(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+    called = []
+    monkeypatch.setattr(pipewire_backend, "verify_pipewire_effect", lambda *a, **k: called.append(1))
+
+    window.measure_btn.click()
+
+    assert called == []
+    assert "needs the EQ engine running" in window.apo_status.text()
+    assert "cannot run" in window.diag_details.toPlainText()
 
 
 def test_auto_apply_reapplies_through_pipewire(qtbot, monkeypatch):

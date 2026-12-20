@@ -1,9 +1,12 @@
 ﻿import json
+import os
+import shutil
 import sys
+import time
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
-from PySide6.QtCore import Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QProcess, Qt, QThread, QUrl, Signal
 from PySide6.QtCore import QTimer
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
@@ -69,7 +72,33 @@ class _ApoMeasurementWorker(QThread):
             self.result_ready.emit(result)
 
 
+class _PipeWireMeasurementWorker(QThread):
+    progress = Signal(str, int)
+    result_ready = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, profile):
+        super().__init__()
+        self.profile = profile
+
+    def run(self):
+        try:
+            result = pipewire_backend.verify_pipewire_effect(
+                self.profile,
+                progress=lambda message, value: self.progress.emit(message, int(value)),
+            )
+        except Exception as error:
+            self.failed.emit(str(error))
+        else:
+            self.result_ready.emit(result)
+
+
 class AudioLabWindow(QMainWindow):
+    AB_TONE_ROUNDS = 4
+    AB_TONE_SECONDS = 3.0
+    AB_LIVE_INTERVAL_MS = 5000
+    AB_LIVE_MAX_SWITCHES = 24
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("AudioLab Equalizer")
@@ -92,9 +121,20 @@ class AudioLabWindow(QMainWindow):
         self._ab_test_active = False
         self._ab_test_restore_profile = None
         self._ab_test_ticks = 0
+        self._ab_test_mode = "tone"
+        self._ab_test_phase = None
+        self._ab_tone_proc = None
+        self._ab_next_switch = None
+        self._ab_switch_label = ""
         self._ab_test_timer = QTimer(self)
         self._ab_test_timer.setSingleShot(True)
-        self._ab_test_timer.timeout.connect(self._ab_test_tick)
+        self._ab_test_timer.timeout.connect(self._on_ab_timer)
+        self._ab_countdown_timer = QTimer(self)
+        self._ab_countdown_timer.setInterval(250)
+        self._ab_countdown_timer.timeout.connect(self._update_ab_countdown)
+        # Persistent verdict shown in the Status pill after a check/measurement;
+        # cleared as soon as the user performs another action.
+        self._status_sticky: tuple[str, str] | None = None
         self._measure_worker = None
         self._measure_dialog = None
         self._measurement_history = load_history()
@@ -171,12 +211,14 @@ class AudioLabWindow(QMainWindow):
             if self._pipewire
             else "Apply a flat profile temporarily without deleting your saved profile. Click again to restore.")
         self.bypass_btn.clicked.connect(self._toggle_bypass)
-        self.measure_btn = QPushButton("Measure APO effect")
-        self.measure_btn.setToolTip("Play a test tone and measure whether Equalizer APO changes it. Shows PASS/FAIL.")
-        self.measure_btn.clicked.connect(self._measure_apo_effect)
         if self._pipewire:
-            # Loopback verification is Windows/APO-only for now; use Bypass/Restore to compare by ear.
-            self.measure_btn.setVisible(False)
+            self.measure_btn = QPushButton("Measure effect (tone)")
+            self.measure_btn.setToolTip(
+                "Play a 1 kHz tone and measure whether AudioLab's PipeWire engine changes it. Shows PASS/FAIL (about 8 seconds).")
+        else:
+            self.measure_btn = QPushButton("Measure APO effect")
+            self.measure_btn.setToolTip("Play a test tone and measure whether Equalizer APO changes it. Shows PASS/FAIL.")
+        self.measure_btn.clicked.connect(self._measure_effect)
         troubleshoot = QPushButton("Troubleshooting...")
         troubleshoot.setToolTip("Open device targeting, diagnostics, logs, and config tools.")
         troubleshoot.clicked.connect(lambda: self.stack.setCurrentIndex(3))
@@ -185,6 +227,15 @@ class AudioLabWindow(QMainWindow):
         self._measure_buttons = [self.measure_btn]
         status_actions.addStretch(1)
         status_layout.addLayout(status_actions)
+        # Always-visible A/B test banner (the Status box stays on screen on every
+        # tab, unlike the A/B label that lives on the Troubleshooting page).
+        self.ab_banner = QLabel("")
+        self.ab_banner.setWordWrap(True)
+        self.ab_banner.setStyleSheet(
+            "padding: 6px 8px; border-radius: 4px; background: #fff8e1; color: #7a4a00;"
+            " border: 1px solid #b26a00; font-weight: 600;")
+        self.ab_banner.setVisible(False)
+        status_layout.addWidget(self.ab_banner)
         layout.addWidget(status_box)
 
         options = QGroupBox("Options")
@@ -264,6 +315,7 @@ class AudioLabWindow(QMainWindow):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         scroll.setWidget(root)
+        self.scroll = scroll
         self.setCentralWidget(scroll)
         self.apo_apply_timer = QTimer(self)
         self.apo_apply_timer.setSingleShot(True)
@@ -447,13 +499,25 @@ class AudioLabWindow(QMainWindow):
         verify_box = QGroupBox("Verify / diagnostics")
         verify_layout = QVBoxLayout(verify_box)
         verify_actions = QHBoxLayout()
+        if self._pipewire:
+            measure_item = (
+                "Measure effect (tone)",
+                "Play a 1 kHz tone and measure whether AudioLab's engine changes it. Shows PASS/FAIL (about 8 seconds).",
+                self._measure_pipewire_effect,
+            )
+        else:
+            measure_item = (
+                "Measure APO effect",
+                "Play a 1 kHz tone and capture loopback to measure PASS/FAIL.",
+                self._measure_apo_effect,
+            )
         verify_items = [
             ("Check audio is affected", "Run connection/config checks for the current profile.", self._show_diagnostics),
-            ("A/B test sound (obvious)", "Temporarily apply a very obvious EQ, then click again to restore.", self._toggle_ab_test),
+            ("A/B test sound (obvious)", "Play a loud/quiet 1 kHz test tone through the EQ engine, then click again to restore.", self._toggle_ab_test),
+            measure_item,
         ]
         if not self._pipewire:
             verify_items += [
-                ("Measure APO effect", "Play a 1 kHz tone and capture loopback to measure PASS/FAIL.", self._measure_apo_effect),
                 ("Measurement history", "Show saved measurement results for this PC.", self._show_measurement_history),
             ]
         verify_items += [
@@ -468,7 +532,7 @@ class AudioLabWindow(QMainWindow):
             verify_actions.addWidget(button)
             if text == "A/B test sound (obvious)":
                 self.ab_test_btn = button
-            if text == "Measure APO effect":
+            if text.startswith("Measure "):
                 self.measure_btn_trouble = button
             if text == "Measurement history":
                 self.history_btn = button
@@ -503,7 +567,9 @@ class AudioLabWindow(QMainWindow):
         self.diag_details = QPlainTextEdit()
         self.diag_details.setReadOnly(True)
         self.diag_details.setMinimumHeight(180)
-        self.diag_details.setPlaceholderText("Click 'Check audio is affected' to show detailed checks here.")
+        self.diag_details.setPlaceholderText(
+            "Click 'Check audio is affected' for connection checks, or 'Measure effect (tone)' to play a 1 kHz "
+            "tone and get a measured PASS/FAIL. The latest result is also shown in the Status box at the top.")
         details_layout.addWidget(self.diag_details)
         layout.addWidget(details_box)
         layout.addStretch(1)
@@ -789,10 +855,13 @@ class AudioLabWindow(QMainWindow):
                     lines.extend(f"    {line}" for line in tail)
         lines.append("")
         lines.append("How to verify audio is affected:")
-        lines.append("1. Click Apply to PipeWire; 'AudioLab Equalizer' (audiolab.eq_input) becomes the default output.")
-        lines.append("2. Move apps that are pinned to another sink (e.g. an old Easy Effects sink) to AudioLab Equalizer.")
-        lines.append("3. Use Bypass EQ / Restore EQ to compare with and without the EQ.")
-        lines.append("4. If the engine failed, the log path above is in the output and audio stays on your normal device.")
+        lines.append("1. Click 'Measure effect (tone)' for a measured PASS/FAIL: it plays a 1 kHz tone through the")
+        lines.append("   engine with a quiet and a loud test EQ and checks that the output changes.")
+        lines.append("2. Click 'A/B test sound (obvious)' to hear loud vs quiet 1 kHz tones through the engine.")
+        lines.append("3. Or use Bypass EQ / Restore EQ to compare your music with and without the EQ.")
+        lines.append("4. 'AudioLab Equalizer' must be the default output; apps pinned to another sink (e.g. an old")
+        lines.append("   Easy Effects sink) stay flat until moved to AudioLab Equalizer.")
+        lines.append("5. If the engine failed, the log path above is in the output and audio stays on your normal device.")
         return "\n".join(lines), ok
 
     def _diagnostics_text(self) -> str:
@@ -829,21 +898,40 @@ class AudioLabWindow(QMainWindow):
             lines.append("        Click Apply to Equalizer APO to restore your saved profile.")
         return "\n".join(lines), bool(diag["ok"])
 
+    def _set_persistent_status(self, level: str, text: str):
+        """Show a verdict in the Status pill that survives the 5 s status refresh."""
+        self._status_sticky = (level, text)
+        self._set_status_indicator(level, text)
+
+    def _scroll_to_widget(self, widget):
+        scroll = getattr(self, "scroll", None)
+        if scroll is None or widget is None:
+            return
+        QTimer.singleShot(0, lambda: scroll.ensureWidgetVisible(widget, 20, 20))
+
     def _show_diagnostics(self):
         text, ok = self._diagnostics_text()
         if hasattr(self, "diag_details"):
             self.diag_details.setPlainText(text)
         if hasattr(self, "stack"):
             self.stack.setCurrentIndex(3)
-        self._set_status_indicator("ready" if ok else "warn",
-                                   "Diagnostics updated in Troubleshooting." if ok else "Diagnostics found issues. See Troubleshooting.")
+        self._scroll_to_widget(getattr(self, "diag_details", None))
+        if ok:
+            summary = ("Audio check PASS: the EQ engine is running and AudioLab Equalizer is the default output. "
+                       "Full checks are shown below under 'Status details'.")
+        else:
+            first_check = next((line.strip() for line in text.splitlines() if line.strip().startswith("[CHECK]")),
+                               "see the checks")
+            summary = (f"Audio check NEEDS ATTENTION: {first_check} "
+                       "Full checks are shown below under 'Status details'.")
+        self._set_persistent_status("ready" if ok else "warn", summary)
 
     def _copy_diagnostics(self):
         text, ok = self._diagnostics_text()
         QApplication.clipboard().setText(text)
         if hasattr(self, "diag_details"):
             self.diag_details.setPlainText(text)
-        self._set_status_indicator("ready" if ok else "warn", "Diagnostics copied to clipboard.")
+        self._set_persistent_status("ready" if ok else "warn", "Diagnostics copied to clipboard.")
 
     def _export_diagnostics_report(self):
         text, ok = self._diagnostics_text()
@@ -877,10 +965,7 @@ class AudioLabWindow(QMainWindow):
 
     def _toggle_ab_test(self):
         if self._pipewire:
-            if self._ab_test_active:
-                self._stop_pipewire_ab_test()
-            else:
-                self._start_pipewire_ab_test()
+            self._toggle_pipewire_ab_test("tone")
             return
         if self._ab_test_active:
             self._stop_ab_test()
@@ -890,64 +975,261 @@ class AudioLabWindow(QMainWindow):
     def _toggle_live_ab_test(self):
         """Start/stop live A/B using the user's own music (no test tone)."""
         if self._pipewire:
-            if self._ab_test_active:
-                self._stop_pipewire_ab_test()
-            else:
-                self._start_pipewire_ab_test()
+            self._toggle_pipewire_ab_test("live")
             return
         if self._ab_test_active:
             self._stop_ab_test()
             return
         self._start_ab_test(mode="live")
 
-    def _start_pipewire_ab_test(self):
-        """Linux A/B: keep an obvious test profile applied until clicked again.
+    def _toggle_pipewire_ab_test(self, mode: str):
+        if self._ab_test_active:
+            if self._ab_test_mode == mode:
+                self._stop_pipewire_ab_test()
+                return
+            # Switching mode mid-test: keep the original profile to restore.
+            restore = self._ab_test_restore_profile
+            self._cancel_ab_test_runtime()
+            self._ab_test_restore_profile = restore
+        self._start_pipewire_ab_test(mode)
 
-        The PipeWire engine is a filter-chain process, so switching profiles
-        means restarting it; we therefore apply one obvious boost and let the
-        user compare by ear, then restore the saved profile on the next click.
-        """
-        self._ab_test_restore_profile = deepcopy(self.profile)
-        self._ab_test_mode = "tone"
-        self._ab_test_state = "obvious"
-        self._ab_test_ticks = 0
-        candidate = self._ab_test_profile(True)
-        if not self._apply_pipewire(announce=False, profile=candidate):
-            self._ab_test_restore_profile = None
+    def _set_ab_message(self, text: str, level: str = "warn"):
+        """Update the A/B banner (visible on every tab) and the Troubleshooting label."""
+        if hasattr(self, "ab_banner"):
+            self.ab_banner.setText(text)
+            self.ab_banner.setVisible(bool(text))
             if hasattr(self, "ab_test_label"):
-                self.ab_test_label.setText("A/B test could not start: the PipeWire engine failed to apply the test profile.")
-            return
-        self._ab_test_active = True
-        if hasattr(self, "ab_test_btn"):
-            self.ab_test_btn.setText("Stop A/B test (restore)")
-        if hasattr(self, "live_ab_btn"):
-            self.live_ab_btn.setText("Stop A/B test (restore)")
-        if hasattr(self, "ab_test_label"):
-            self.ab_test_label.setText(
-                "A/B TEST ACTIVE: an obvious boost (+12 dB @ 1 kHz) is applied through PipeWire. "
-                "Listen for a clear change, then click Stop to restore your profile.")
+                self.ab_test_label.setText(text)
+            if text:
+                if level == "error":
+                    self.ab_banner.setStyleSheet(
+                        "padding: 6px 8px; border-radius: 4px; background: #fdecea; color: #7f1d1d;"
+                        " border: 1px solid #b3261e; font-weight: 600;")
+                elif level == "done":
+                    self.ab_banner.setStyleSheet(
+                        "padding: 6px 8px; border-radius: 4px; background: #e8f5e9; color: #1b5e20;"
+                        " border: 1px solid #1f7a1f; font-weight: 600;")
+                else:
+                    self.ab_banner.setStyleSheet(
+                        "padding: 6px 8px; border-radius: 4px; background: #fff8e1; color: #7a4a00;"
+                        " border: 1px solid #b26a00; font-weight: 600;")
+            if text and level == "active":
+                self._status_sticky = None
+                self._set_status_indicator("warn", text)
+        elif hasattr(self, "ab_test_label"):
+            self.ab_test_label.setText(text)
 
-    def _stop_pipewire_ab_test(self):
+    def _hide_ab_message_if_idle(self):
+        if not self._ab_test_active and hasattr(self, "ab_banner"):
+            text = self.ab_banner.text()
+            if text.startswith("A/B test ended"):
+                self._set_ab_message("")
+
+    def _ab_restore_base(self):
+        """Return the profile that was running before the A/B test.
+
+        Prefer the profile saved by the engine in its state file so the test
+        restores what is actually running, even when the editor shows another
+        profile; fall back to the editor profile.
+        """
+        try:
+            status = pipewire_backend.get_pipewire_status()
+        except Exception:
+            status = {}
+        engine_profile = status.get("profile_dict") if isinstance(status, dict) else None
+        if isinstance(engine_profile, dict):
+            try:
+                return EqualizerProfile.from_dict(engine_profile)
+            except (KeyError, TypeError, ValueError):
+                pass
+        return deepcopy(self.profile)
+
+    def _cancel_ab_test_runtime(self):
+        """Stop timers/processes and reset A/B widgets without touching the engine."""
+        self._ab_test_active = False
         self._ab_test_timer.stop()
+        self._ab_countdown_timer.stop()
+        self._ab_next_switch = None
+        self._ab_test_phase = None
+        if self._ab_tone_proc is not None:
+            proc = self._ab_tone_proc
+            self._ab_tone_proc = None
+            try:
+                proc.kill()
+                proc.waitForFinished(500)
+            except Exception:
+                pass
+            try:
+                proc.deleteLater()
+            except Exception:
+                pass
         if hasattr(self, "ab_test_btn"):
             self.ab_test_btn.setText("A/B test sound (obvious)")
         if hasattr(self, "live_ab_btn"):
             self.live_ab_btn.setText("Live A/B (your music)")
-        if hasattr(self, "ab_test_label"):
-            self.ab_test_label.setText("")
-        self.player.stop()
+
+    def _cancel_ab_test_for_user_action(self):
+        """An explicit Apply/Bypass click replaces an A/B test; drop it silently."""
+        if not self._ab_test_active and self._ab_test_restore_profile is None:
+            return
+        was_active = self._ab_test_active
+        self._cancel_ab_test_runtime()
+        self._ab_test_restore_profile = None
+        if was_active or (hasattr(self, "ab_banner") and self.ab_banner.isVisible()):
+            self._set_ab_message("")
+
+    def _start_pipewire_ab_test(self, mode: str = "tone"):
+        """Linux A/B: actually change the sound through the PipeWire engine.
+
+        ``tone`` plays loud/quiet 1 kHz test tones through the engine;
+        ``live`` alternates your music between your EQ and flat every 5 s.
+        Both show their state in the Status box banner and restore the
+        engine's previous profile when stopped.
+        """
+        if self._ab_test_active:
+            return
+        if self._ab_test_restore_profile is None:
+            try:
+                status = pipewire_backend.get_pipewire_status()
+            except Exception:
+                status = {}
+            if not status.get("running"):
+                message = ("A/B test needs the EQ engine running. Click 'Apply to PipeWire' first, "
+                           "then start the A/B test.")
+                self._set_ab_message(message, "error")
+                self._set_persistent_status("warn", message)
+                return
+            self._ab_test_restore_profile = self._ab_restore_base()
+        self._ab_test_mode = "live" if mode == "live" else "tone"
+        self._ab_test_active = True
+        self._ab_test_ticks = 0
+        self._ab_test_phase = None
+        self._ab_next_switch = None
+        if hasattr(self, "ab_test_btn"):
+            self.ab_test_btn.setText("Stop A/B test (restore)")
+        if hasattr(self, "live_ab_btn"):
+            self.live_ab_btn.setText("Stop live A/B (restore)")
+        if self._ab_test_mode == "live":
+            self._ab_test_phase = "eq"
+            self._pw_ab_live_step()
+        else:
+            self._pw_ab_tone_step()
+
+    def _play_ab_tone(self):
+        tone_path = self.tone_dir / "ab-test-1000hz.wav"
+        try:
+            write_test_tone(tone_path, 1000, 3.0, seconds=self.AB_TONE_SECONDS)
+        except Exception as error:
+            self._abort_pipewire_ab_test(f"A/B test could not create the test tone: {error}")
+            return
+        if not shutil.which("pw-play"):
+            self._abort_pipewire_ab_test("A/B test needs 'pw-play' (PipeWire tools) to play the test tone.")
+            return
+        proc = QProcess(self)
+        self._ab_tone_proc = proc
+        proc.finished.connect(self._on_ab_tone_finished)
+        proc.errorOccurred.connect(self._on_ab_tone_error)
+        proc.start("pw-play", ["--target", pipewire_backend.ENGINE_INPUT_NODE, str(tone_path)])
+
+    def _on_ab_tone_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart and self._ab_tone_proc is not None:
+            self._on_ab_tone_finished(-1, None)
+
+    def _on_ab_tone_finished(self, exit_code, exit_status):
+        if not self._ab_test_active or self._ab_test_mode != "tone":
+            return
+        proc = self._ab_tone_proc
+        self._ab_tone_proc = None
+        if proc is not None:
+            try:
+                proc.deleteLater()
+            except Exception:
+                pass
+        self._ab_test_ticks += 1
+        if self._ab_test_ticks >= self.AB_TONE_ROUNDS:
+            self._set_ab_message("A/B test finished - restoring your profile...", "active")
+            QTimer.singleShot(0, self._stop_pipewire_ab_test)
+            return
+        QTimer.singleShot(350, self._pw_ab_tone_step)
+
+    def _pw_ab_tone_step(self):
+        """Apply the next loud/quiet test profile, then play the 1 kHz tone through it."""
+        if not self._ab_test_active or self._ab_test_mode != "tone":
+            return
+        loud = (self._ab_test_ticks % 2 == 0)
+        self._ab_test_phase = "loud" if loud else "quiet"
+        candidate = self._ab_test_profile(loud)
+        if not self._apply_pipewire(announce=False, profile=candidate):
+            self._abort_pipewire_ab_test("A/B test could not apply the test profile to the PipeWire engine.")
+            return
+        state = "LOUD (+12 dB @ 1 kHz)" if loud else "QUIET (-12 dB @ 1 kHz)"
+        self._set_ab_message(
+            f"A/B TEST RUNNING (round {min(self._ab_test_ticks + 1, self.AB_TONE_ROUNDS)} of {self.AB_TONE_ROUNDS}): "
+            f"playing a 1 kHz tone through {state}. Click 'Stop A/B test' to restore your profile.", "active")
+        self._play_ab_tone()
+
+    def _pw_ab_live_step(self):
+        """Apply the next live phase (your EQ <-> flat) and schedule the next switch."""
+        if not self._ab_test_active or self._ab_test_mode != "live":
+            return
+        phase = self._ab_test_phase or "eq"
+        obvious = phase == "eq"
+        candidate = self._ab_test_profile(obvious)
+        if not self._apply_pipewire(announce=False, profile=candidate):
+            self._abort_pipewire_ab_test("A/B test could not apply the test profile to the PipeWire engine.")
+            return
+        self._ab_test_ticks += 1
+        if self._ab_test_ticks >= self.AB_LIVE_MAX_SWITCHES:
+            self._set_ab_message("A/B test finished - restoring your profile...", "active")
+            QTimer.singleShot(0, self._stop_pipewire_ab_test)
+            return
+        self._ab_test_phase = "flat" if obvious else "eq"
+        self._ab_switch_label = "FLAT (no EQ)" if obvious else "YOUR EQ"
+        self._ab_next_switch = time.monotonic() + self.AB_LIVE_INTERVAL_MS / 1000.0
+        self._update_ab_countdown()
+        self._ab_countdown_timer.start()
+        self._ab_test_timer.start(self.AB_LIVE_INTERVAL_MS)
+
+    def _update_ab_countdown(self):
+        if not self._ab_test_active or self._ab_test_mode != "live" or self._ab_next_switch is None:
+            self._ab_countdown_timer.stop()
+            return
+        remaining = max(0, int(round(self._ab_next_switch - time.monotonic())))
+        current = "FLAT (no EQ)" if self._ab_test_phase == "eq" else "YOUR EQ"
+        self._set_ab_message(
+            f"A/B TEST RUNNING (live): now playing your music with {current} - switching to "
+            f"{self._ab_switch_label} in {remaining} s. Click 'Stop live A/B' to restore your profile.", "active")
+
+    def _on_ab_timer(self):
+        if self._pipewire:
+            self._pw_ab_live_step()
+        else:
+            self._ab_test_tick()
+
+    def _abort_pipewire_ab_test(self, message: str):
+        self._stop_pipewire_ab_test()
+        restored = self._ab_test_restore_profile is None
+        tail = (" Your previous profile was restored." if restored
+                else " Restoring your previous profile failed - click 'Apply to PipeWire' to recover.")
+        self._set_ab_message(message + tail, "error")
+        self._set_persistent_status("error" if not restored else "warn", message + tail)
+
+    def _stop_pipewire_ab_test(self):
+        self._cancel_ab_test_runtime()
         restore = self._ab_test_restore_profile
-        self._ab_test_active = False
-        self._ab_test_state = "normal"
+        self._ab_test_restore_profile = None
         if restore is None:
+            self._set_ab_message("")
             return
         if self._apply_pipewire(announce=False, profile=restore):
-            self._ab_test_restore_profile = None
+            self._set_ab_message(f"A/B test ended - restored '{restore.name}'.", "done")
             self._refresh_pipewire_status("A/B test ended; profile restored")
+            QTimer.singleShot(8000, self._hide_ab_message_if_idle)
         else:
             # Keep the restore profile so the user can retry with Apply.
-            if hasattr(self, "ab_test_label"):
-                self.ab_test_label.setText("A/B test ended but restoring your profile failed. Click 'Apply to PipeWire' to recover.")
+            self._ab_test_restore_profile = restore
+            self._set_ab_message(
+                "A/B test ended but restoring your profile failed. Click 'Apply to PipeWire' to recover.", "error")
             self._refresh_pipewire_status("A/B test restore failed")
 
     def _start_ab_test(self, mode: str | None = None):
@@ -1071,6 +1353,103 @@ class AudioLabWindow(QMainWindow):
             self._refresh_apo_status("A/B stopped but restore failed")
             QMessageBox.warning(self, "Could not restore profile", f"A/B test ended but restore failed: {error}\n\nYour previous profile was not restored. Click Apply to Equalizer APO to reapply it.")
 
+    def _measure_effect(self):
+        if self._pipewire:
+            self._measure_pipewire_effect()
+        else:
+            self._measure_apo_effect()
+
+    def _measure_pipewire_effect(self):
+        """Linux measured check: play a 1 kHz tone through the engine and capture the output device."""
+        if self._measure_worker is not None and self._measure_worker.isRunning():
+            return
+        if self._ab_test_active:
+            self._stop_pipewire_ab_test()
+        try:
+            status = pipewire_backend.get_pipewire_status()
+        except Exception as error:
+            status = {"running": False, "error": str(error)}
+        if not status.get("running"):
+            message = ("Measured check needs the EQ engine running. Click 'Apply to PipeWire' first, "
+                       "then click 'Measure effect (tone)'.")
+            self._set_persistent_status("warn", message)
+            if hasattr(self, "diag_details"):
+                self.diag_details.setPlainText("Measured check cannot run: AudioLab's PipeWire engine is not running.\n" + message)
+                self.stack.setCurrentIndex(3)
+                self._scroll_to_widget(self.diag_details)
+            return
+        for button in getattr(self, "_measure_buttons", [self.measure_btn]):
+            button.setEnabled(False)
+        self._measure_dialog = QProgressDialog("Preparing measured check...", None, 0, 100, self)
+        self._measure_dialog.setWindowTitle("Measure effect (tone)")
+        self._measure_dialog.setWindowModality(Qt.WindowModal)
+        self._measure_dialog.setMinimumDuration(0)
+        self._measure_dialog.setAutoClose(False)
+        self._measure_dialog.setAutoReset(False)
+        self._measure_dialog.show()
+        self._measure_worker = _PipeWireMeasurementWorker(deepcopy(self.profile))
+        self._measure_worker.progress.connect(self._measurement_progress)
+        self._measure_worker.result_ready.connect(self._pipewire_measurement_finished)
+        self._measure_worker.failed.connect(self._pipewire_measurement_failed)
+        self._measure_worker.finished.connect(self._measurement_thread_done)
+        self._measure_worker.start()
+
+    def _pipewire_measurement_finished(self, result):
+        self._close_measure_dialog()
+        self._refresh_pipewire_status()
+        passed = bool(result.get("passed"))
+        difference = float(result.get("difference_db", 0.0))
+        threshold = result.get("threshold_db", pipewire_backend.MEASURE_PASS_DIFFERENCE_DB)
+        lines = [
+            f"Measured check (PipeWire engine): {'PASS' if passed else 'FAIL'}",
+            "A 1 kHz tone was played through AudioLab Equalizer and captured at the output device"
+            f" ({result.get('target_sink')}), once with a quiet (-12 dB @ 1 kHz) and once with a loud"
+            " (+12 dB @ 1 kHz) test EQ.",
+            f"  Quiet test profile: {float(result.get('quiet_db', 0.0)):+.1f} dBFS at 1 kHz",
+            f"  Loud test profile:  {float(result.get('loud_db', 0.0)):+.1f} dBFS at 1 kHz",
+            f"  Difference: {difference:.1f} dB (PASS needs at least {threshold} dB)",
+            ("The engine is clearly changing the audio reaching your device. Your profile was restored."
+             if passed else
+             "The engine did not change the test tone as expected. Check that AudioLab Equalizer is the "
+             "default output and that EasyEffects or another filter is not intercepting audio."),
+            "",
+        ]
+        text = "\n".join(lines)
+        if hasattr(self, "diag_details"):
+            previous = self.diag_details.toPlainText()
+            if previous.startswith("Measured check"):
+                previous = ""
+            self.diag_details.setPlainText(text + ("\n" + previous if previous else ""))
+            self.stack.setCurrentIndex(3)
+            self._scroll_to_widget(self.diag_details)
+        summary = (f"Measured check {'PASS' if passed else 'FAIL'}: a 1 kHz tone changed by {difference:.1f} dB "
+                   f"through the engine (needs {threshold} dB). Full result is below under 'Status details'.")
+        self._set_persistent_status("ready" if passed else "warn", summary)
+        QMessageBox.information(
+            self, "Measured check result",
+            f"{'PASS' if passed else 'FAIL'}: a 1 kHz test tone changed by {difference:.1f} dB through "
+            f"AudioLab's PipeWire engine (PASS needs {threshold} dB).\n\n"
+            "The same result is shown in the Status box and under Troubleshooting > Status details. "
+            "Your profile was restored.")
+
+    def _pipewire_measurement_failed(self, message):
+        self._close_measure_dialog()
+        self._refresh_pipewire_status()
+        lowered = str(message).lower()
+        if "restore" in lowered:
+            summary = f"Measured check failed and restore may not have completed: {message} Click 'Apply to PipeWire'."
+        else:
+            summary = f"Measured check failed: {message}"
+        if hasattr(self, "diag_details"):
+            previous = self.diag_details.toPlainText()
+            if previous.startswith("Measured check"):
+                previous = ""
+            self.diag_details.setPlainText(summary + "\n\n" + previous)
+            self.stack.setCurrentIndex(3)
+            self._scroll_to_widget(self.diag_details)
+        self._set_persistent_status("error", summary)
+        QMessageBox.warning(self, "Measured check failed", str(message))
+
     def _measure_apo_effect(self):
         if self._measure_worker is not None and self._measure_worker.isRunning():
             return
@@ -1165,6 +1544,7 @@ class AudioLabWindow(QMainWindow):
 
     def _toggle_pipewire_bypass(self):
         """Linux bypass: stop the engine and return audio to the normal device."""
+        self._cancel_ab_test_for_user_action()
         if self._bypass_restore_profile is None:
             self._bypass_restore_profile = deepcopy(self.profile)
             try:
@@ -1435,10 +1815,17 @@ class AudioLabWindow(QMainWindow):
             text = "PipeWire EQ: bypassed (no EQ processing) - click Apply to enable"
             level = "warn"
         if message:
+            self._status_sticky = None
             text = f"{message} | {text}"
             lower = message.lower()
             if any(word in lower for word in ("fail", "error", "problem")):
                 level = "error"
+        elif self._ab_test_active and hasattr(self, "ab_banner") and self.ab_banner.text().strip():
+            # Keep the A/B state visible in the always-on Status pill while a test runs.
+            text = self.ab_banner.text().strip()
+            level = "warn"
+        elif self._status_sticky is not None:
+            level, text = self._status_sticky
         self._set_status_indicator(level, text)
         if hasattr(self, "pw_paths_label"):
             lines = [f"Config: {status.get('config_path')}", f"Log: {status.get('log_path')}"]
@@ -2400,6 +2787,7 @@ class AudioLabWindow(QMainWindow):
 
     def apply_to_apo(self):
         if self._pipewire:
+            self._cancel_ab_test_for_user_action()
             self._apply_pipewire(announce=True)
             return
         config_path = discover_apo_config()

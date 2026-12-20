@@ -5,17 +5,26 @@
 ### Added
 - Native PipeWire EQ backend (`audiolab.integrations.pipewire`) for Linux: renders AudioLab profiles (graphic/parametric bands + preamp) as a standalone `libpipewire-module-filter-chain` config, publishes the "AudioLab Equalizer" sink and pins the engine output to the real device. No root daemon, no Equalizer APO, no EasyEffects dependency.
 - systemd user service (`audiolab-eq.service`) hosts the engine: enabled on Apply so EQ survives logout/login, `Restart=on-failure`, and a `poststart` hook that restores AudioLab's sink as default after login or a crash restart.
-- Linux UI path: **Apply to PipeWire**, Bypass/Restore through the engine, A/B test through the engine, auto-apply, game auto-switch using `/proc` process names, periodic status refresh, diagnostics/export, and a Troubleshooting engine box (open engine folder, re-apply current profile).
+- Linux UI path: **Apply to PipeWire**, Bypass/Restore through the engine, A/B tests through the engine, auto-apply, game auto-switch using `/proc` process names, periodic status refresh, diagnostics/export, and a Troubleshooting engine box (open engine folder, re-apply current profile).
+- Linux **A/B tests that actually change the sound**: "A/B test sound (obvious)" plays 3 s 1 kHz tones through the engine alternating LOUD (+12 dB @ 1 kHz) and QUIET (-12 dB @ 1 kHz) test profiles for 4 rounds; "Live A/B (your music)" alternates the running engine between YOUR EQ and FLAT every 5 s. Both show their state in a banner in the Status box (visible on every tab) and in the Status pill, restore the engine's previously applied profile when stopped or finished, and require the engine to be running.
+- Linux **measured check** ("Measure effect (tone)" in the Status box and Troubleshooting): plays a 1 kHz tone through the engine with quiet and loud test profiles, captures the output device's monitor with `pw-cat`, measures the 1 kHz level (Goertzel) and reports PASS when loud − quiet is at least 8 dB, then restores the running profile. Result is shown in the Status pill, under Troubleshooting > Status details (scrolled into view) and in a dialog. CLI: `pipewire verify`.
+- Engine state now stores the full applied profile (`profile_dict`), exposed in `get_pipewire_status()`; A/B restores what the engine is actually running.
 - Backend selector: `AUDIOLAB_BACKEND=apo|pipewire` (default `pipewire` on Linux, `apo` elsewhere).
-- CLI: `python -m audiolab.integrations.pipewire {status,diagnose,render,apply,bypass,poststart}`.
+- CLI: `python -m audiolab.integrations.pipewire {status,diagnose,render,apply,bypass,poststart,verify}`.
 
 ### Changed
 - Apply now waits for the engine output to be linked to the target sink before making AudioLab's sink default. If WirePlumber reroutes the output to another filter (for example EasyEffects with "Process all outputs"), Apply fails, rolls back, restores the previous default and explains the interception instead of creating a feedback loop.
 - Diagnostics report a running EasyEffects sink as a conflict.
+- "Check audio is affected" now scrolls to the Status details and shows a one-line PASS/NEEDS ATTENTION verdict in the Status box that is no longer overwritten by the 5 s status refresh (it clears on the next explicit action).
+
+### Fixed
+- Linux A/B test no longer only applies a static test profile with no tone and no alternation: it now plays tones / switches your music and shows clearly what it is doing.
+- "Check audio is affected" result was hidden below the fold on the Troubleshooting tab; it is now scrolled into view and summarised in the Status box.
+- Export diagnostics report referenced `os` without importing it.
 
 ### Notes / limits
-- Validated on the Arctis Nova 7: measured tone response matches the analytic filter curve, profile change while playing, bypass/restore, and crash recovery (systemd restart restores the default sink and output link). Remaining: listening checks with game/Discord/Spotify/browser, USB replug, logout/login, then EasyEffects retirement.
-- Linux engine is stereo only; profile changes and A/B restart the engine (brief gap), stream targets are not moved automatically, and the output device is picked at Apply time.
+- Validated on the Arctis Nova 7: measured tone response matches the analytic filter curve, profile change while playing, bypass/restore, crash recovery (systemd restart restores the default sink and output link), the measured check (24.0 dB loud-vs-quiet difference, PASS) and both A/B modes through the real UI code path. Remaining: listening checks with game/Discord/Spotify/browser, USB replug, logout/login, then EasyEffects retirement.
+- Linux engine is stereo only; profile changes, A/B phases and the measured check restart the engine (brief gap), stream targets are not moved automatically, and the output device is picked at Apply time.
 
 ## 0.8.1 - 2026-12-08 (bridge)
 
