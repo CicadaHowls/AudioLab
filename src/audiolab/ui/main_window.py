@@ -2445,6 +2445,10 @@ class AudioLabWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    # Match the desktop entry (audiolab.desktop) so the taskbar/window manager
+    # groups the window with AudioLab's pinned icon instead of a second entry.
+    app.setApplicationName("audiolab")
+    app.setDesktopFileName("audiolab")
     app.setQuitOnLastWindowClosed(False)
 
     # Single-instance guard: focus existing window instead of spawning another tray icon.
