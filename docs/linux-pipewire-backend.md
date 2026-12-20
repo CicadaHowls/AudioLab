@@ -197,7 +197,17 @@ Apply notes:
 - **Live A/B (your music)** (Personalize tab) alternates the running engine
   between YOUR EQ and FLAT (no EQ) every 5 s while the user's music keeps
   playing (up to 24 switches), then restores; clicking Stop restores
-  immediately.
+  immediately. Switching is **in place, without restarting the engine**: PipeWire's
+  filter-chain exposes every band's controls on the live sink node
+  (`pw-cli enum-params <audiolab.eq_input> Props` → `band_N:Gain`), so
+  `set_running_eq()` changes the band gains at runtime (the music keeps playing,
+  no gap). The engine's built-in preamp (a `bq_raw` node) cannot be changed at
+  runtime, so its effect is cancelled for FLAT by scaling the playback stream
+  volume (`audiolab.eq_output` Props `volume` = `10^(preamp/20)`; e.g. 1.2589
+  for a −2 dB preamp), which keeps YOUR EQ and FLAT at matched loudness. If
+  `pw-cli` or the controls are unavailable, live A/B falls back to applying
+  `[A/B YOUR EQ]` / `[A/B FLAT]` test profiles (which restarts the engine, with
+  a short gap) and the banner drops the "(no restart)" note.
 - Both A/B modes show their state in a **banner in the Status box** (visible on
   every tab) and in the Status pill: current phase (loud/quiet or YOUR EQ/FLAT),
   a live countdown for live mode, and the restore result. Clicking Apply or
@@ -225,6 +235,7 @@ from audiolab.integrations.pipewire import (
     get_pipewire_status,
     make_flat_profile,
     render_filter_chain,
+    set_running_eq,
     verify_pipewire_effect,
 )
 
@@ -234,6 +245,7 @@ config = render_filter_chain(profile)      # pure rendering, no side effects
 status = get_pipewire_status()             # includes mode/service_active/service_enabled/target_sink/profile_dict
 bypass_engine()                            # disable service + stop + restore previous default
 result = verify_pipewire_effect(profile)   # measured PASS/FAIL (plays quiet/loud 1 kHz tones; restores running profile)
+set_running_eq(profile, flat=True)         # in-place flat (no restart); flat=False restores the profile's EQ
 ```
 
 For a flat profile while keeping the sink alive, pass
@@ -241,25 +253,28 @@ For a flat profile while keeping the sink alive, pass
 
 ## Verification performed
 
-- Unit tests: `tests/test_pipewire.py` (28 tests) covers rendering, validation,
+- Unit tests: `tests/test_pipewire.py` (31 tests) covers rendering, validation,
   preamp math, target pinning, default-sink parsing, apply/reapply/bypass
   lifecycle, failure rollback, output-link verification (smart-filter
   interception and missing link), conflicting-filter diagnostics (EasyEffects),
   missing-tool behavior, the fake systemd service lifecycle
   (enable/restart/disable, MainPID tracking, poststart rules), persisting the
   applied `profile_dict` in engine state, Goertzel level measurement,
-  measurement-profile construction, and `verify_pipewire_effect` (PASS result,
-  quiet/loud/restore order, restore after capture failure, engine-stopped error).
-- UI tests: `tests/test_pipewire_ui.py` (21 tests) drives `AudioLabWindow` on
+  measurement-profile construction, `verify_pipewire_effect` (PASS result,
+  quiet/loud/restore order, restore after capture failure, engine-stopped error),
+  and `set_running_eq` (pw-cli band-gain and stream-volume commands in place,
+  flat vs EQ values, engine-stopped and missing-pw-cli errors).
+- UI tests: `tests/test_pipewire_ui.py` (22 tests) drives `AudioLabWindow` on
   the PipeWire backend with an in-memory engine: apply, apply failure, bypass +
   restore, restore failure, diagnostics (including the conflicting-filter
-  warning), tone A/B alternation and auto-finish, live A/B EQ/flat switching,
-  engine-profile restore, A/B requiring a running engine, Apply replacing a
-  test, auto-apply paused during A/B, diagnostics verdict in the Status box,
-  measured-check PASS/failure/engine-stopped flows, auto-apply, game
-  auto-switch.
+  warning), tone A/B alternation and auto-finish, live A/B in-place EQ/flat
+  switching without restarting the engine, live A/B fallback to restarting
+  apply, engine-profile restore, A/B requiring a running engine, Apply
+  replacing a test, auto-apply paused during A/B, diagnostics verdict in the
+  Status box, measured-check PASS/failure/engine-stopped flows, auto-apply,
+  game auto-switch.
 - Full suite on Linux (offscreen Qt, `AUDIOLAB_BACKEND=apo` for the Windows
-  tests): 134 passed. `tests/conftest.py` isolates `APPDATA`/`XDG_CONFIG_HOME`
+  tests): 138 passed. `tests/conftest.py` isolates `APPDATA`/`XDG_CONFIG_HOME`
   and stubs informational message boxes so headless runs never block.
 - Live smoke test on PipeWire 1.6.12 with a temporary null sink (default sink
   left untouched): profile preamp -6 dB + +6 dB peaking at 1 kHz, Q 1.
@@ -293,16 +308,24 @@ For a flat profile while keeping the sink alive, pass
 - A/B on the live service through the real UI code path: tone A/B ran rounds
   1-4 (LOUD, QUIET, LOUD, QUIET) with the tone played into
   `audiolab.eq_input`, restored "Personal listening profile" and kept AudioLab
-  as default; live A/B switched the engine to `[A/B YOUR EQ]` then
-  `[A/B FLAT]` and restored on Stop.
+  as default.
+- In-place live switching on the live service: `set_running_eq(profile, flat=True)`
+  set all nine `band_N:Gain` controls to 0 and `audiolab.eq_output` volume to
+  1.258925 (cancelling the −2 dB preamp); `flat=False` restored the nine gains
+  exactly and volume 1.0. Engine MainPID, `NRestarts=0`, engine config mtime and
+  default sink were unchanged throughout — the engine was never restarted.
+  Live A/B driven through the real UI path stayed in place for every switch
+  (YOUR EQ ↔ FLAT) and on Stop, with no engine apply/restart.
 
 ## Not in this milestone / next steps
 
 - **Real-headset validation** on the Arctis Nova 7 (game/Discord/Spotify/browser,
   bypass, USB hotplug, profile change while playing, logout/login restart),
   then retiring EasyEffects.
-- **Live profile updates** without restarting the filter-chain process
-  (A/B and measured checks briefly restart the engine between phases).
+- **Live profile updates** for normal Apply/profile changes without restarting
+  the filter-chain process (`set_running_eq` can do gain-only changes in place
+  when the band layout is identical; Apply, tone A/B and the measured check
+  still restart the engine).
 - **Device picker** for output targets in the UI (CLI `--target-sink` exists).
 - **Per-app routing / moving existing streams** to the AudioLab sink.
 - **Measurement history** for the Linux measured check (Windows only today;

@@ -7,6 +7,7 @@
 - systemd user service (`audiolab-eq.service`) hosts the engine: enabled on Apply so EQ survives logout/login, `Restart=on-failure`, and a `poststart` hook that restores AudioLab's sink as default after login or a crash restart.
 - Linux UI path: **Apply to PipeWire**, Bypass/Restore through the engine, A/B tests through the engine, auto-apply, game auto-switch using `/proc` process names, periodic status refresh, diagnostics/export, and a Troubleshooting engine box (open engine folder, re-apply current profile).
 - Linux **A/B tests that actually change the sound**: "A/B test sound (obvious)" plays 3 s 1 kHz tones through the engine alternating LOUD (+12 dB @ 1 kHz) and QUIET (-12 dB @ 1 kHz) test profiles for 4 rounds; "Live A/B (your music)" alternates the running engine between YOUR EQ and FLAT every 5 s. Both show their state in a banner in the Status box (visible on every tab) and in the Status pill, restore the engine's previously applied profile when stopped or finished, and require the engine to be running.
+- Live A/B switches the running engine **in place** (`set_running_eq`, via `pw-cli` control params on the live sink: `band_N:Gain`), so the music keeps playing with no restart and no gap; the engine preamp is cancelled for FLAT by scaling the playback stream volume, so YOUR EQ and FLAT are loudness-matched. Falls back to a restarting apply when `pw-cli`/controls are unavailable.
 - Linux **measured check** ("Measure effect (tone)" in the Status box and Troubleshooting): plays a 1 kHz tone through the engine with quiet and loud test profiles, captures the output device's monitor with `pw-cat`, measures the 1 kHz level (Goertzel) and reports PASS when loud − quiet is at least 8 dB, then restores the running profile. Result is shown in the Status pill, under Troubleshooting > Status details (scrolled into view) and in a dialog. CLI: `pipewire verify`.
 - Engine state now stores the full applied profile (`profile_dict`), exposed in `get_pipewire_status()`; A/B restores what the engine is actually running.
 - Backend selector: `AUDIOLAB_BACKEND=apo|pipewire` (default `pipewire` on Linux, `apo` elsewhere).
@@ -19,6 +20,7 @@
 
 ### Fixed
 - Linux A/B test no longer only applies a static test profile with no tone and no alternation: it now plays tones / switches your music and shows clearly what it is doing.
+- Live A/B no longer pauses the music while switching: EQ/flat changes are applied to the running PipeWire filter-chain in place (engine PID, service and stream links stay untouched).
 - "Check audio is affected" result was hidden below the fold on the Troubleshooting tab; it is now scrolled into view and summarised in the Status box.
 - Export diagnostics report referenced `os` without importing it.
 

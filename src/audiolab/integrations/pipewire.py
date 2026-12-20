@@ -1148,6 +1148,66 @@ def diagnose_pipewire() -> dict[str, Any]:
     }
 
 
+def set_running_eq(profile: EqualizerProfile, *, flat: bool = False) -> dict[str, Any]:
+    """Change the EQ of the *running* engine in place, without restarting it.
+
+    PipeWire's filter-chain exposes every band's controls on the live sink node
+    (``band_N:Gain`` ...) so streams keep playing with no gap.  The engine's
+    built-in preamp cannot be changed at runtime; instead the playback stream
+    volume is scaled by the preamp delta so the net level matches the requested
+    preamp (``flat=True`` = 0 dB bands and the engine preamp cancelled).
+
+    ``profile`` must be the profile the engine was started with (its active
+    bands map 1:1 to the ``band_N`` nodes in the generated config).  Raises
+    :class:`PipeWireError` when the engine is not running or its nodes/controls
+    are unavailable; callers can then fall back to a full (restarting) apply.
+    """
+    _require_available()
+    if not shutil.which("pw-cli"):
+        raise PipeWireError("pw-cli is not installed; cannot update the running engine in place")
+    status = get_pipewire_status()
+    if not status.get("running"):
+        raise PipeWireError("AudioLab's PipeWire engine is not running.")
+    config = NativeEngineConfig.from_profile(profile)
+    bands = config.active_bands()
+    target_preamp = 0.0 if flat else config.preamp_db
+    output_volume = 10.0 ** ((target_preamp - config.preamp_db) / 20.0)
+    dump = _pw_dump()
+    input_node = _find_node(dump, ENGINE_INPUT_NODE, "Audio/Sink")
+    output_node = _find_node(dump, ENGINE_OUTPUT_NODE)
+    if input_node is None or input_node.get("id") is None:
+        raise PipeWireError("AudioLab's EQ sink is not present in PipeWire.")
+    if output_node is None or output_node.get("id") is None:
+        raise PipeWireError("AudioLab's engine output is not present in PipeWire.")
+    controls = [
+        (f"band_{index}:Gain", 0.0 if flat else band.gain_db)
+        for index, band in enumerate(bands, start=1)
+    ]
+    if controls:
+        items = " ".join(
+            f'"{name}" {json.dumps(round(float(value), 6))}' for name, value in controls
+        )
+        _run_command(
+            ["pw-cli", "set-param", str(int(input_node["id"])), "Props", "{ params = [ " + items + " ] }"],
+            timeout=5.0,
+        )
+    _run_command(
+        ["pw-cli", "set-param", str(int(output_node["id"])), "Props",
+         "{ volume = " + json.dumps(round(float(output_volume), 6)) + " }"],
+        timeout=5.0,
+    )
+    return {
+        "ok": True,
+        "flat": bool(flat),
+        "bands": len(controls),
+        "preamp_db": config.preamp_db,
+        "target_preamp_db": target_preamp,
+        "output_volume": round(float(output_volume), 6),
+        "input_node_id": int(input_node["id"]),
+        "output_node_id": int(output_node["id"]),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Measured verification
 # ---------------------------------------------------------------------------

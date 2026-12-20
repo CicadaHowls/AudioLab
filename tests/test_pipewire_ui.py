@@ -59,6 +59,8 @@ class FakePipeWire:
         self.fail = None
         self.service_enabled = True
         self.previous_default = HARDWARE_SINK
+        self.live_calls = []
+        self.live_fail = None
 
     def status(self):
         running = self.running
@@ -104,11 +106,22 @@ class FakePipeWire:
         return {"ok": True, "stopped": True, "restored_default_sink": self.previous_default,
                 "available": True}
 
+    def set_running_eq(self, profile, *, flat=False):
+        """In-place engine update (no restart, no stream interruption)."""
+        self.live_calls.append((profile, bool(flat)))
+        if self.live_fail:
+            raise pipewire_backend.PipeWireError(self.live_fail)
+        if not self.running:
+            raise pipewire_backend.PipeWireError("AudioLab's PipeWire engine is not running.")
+        return {"ok": True, "flat": bool(flat), "bands": 1, "output_volume": 1.0,
+                "preamp_db": 0.0, "target_preamp_db": 0.0}
+
 
 def _install_backend(monkeypatch, backend):
     monkeypatch.setattr(pipewire_backend, "get_pipewire_status", backend.status)
     monkeypatch.setattr(pipewire_backend, "apply_profile", backend.apply)
     monkeypatch.setattr(pipewire_backend, "bypass_engine", backend.bypass)
+    monkeypatch.setattr(pipewire_backend, "set_running_eq", backend.set_running_eq)
     monkeypatch.setattr(
         pipewire_backend,
         "diagnose_pipewire",
@@ -308,42 +321,77 @@ def test_tone_ab_test_finishes_after_all_rounds_and_restores(qtbot, monkeypatch)
     assert window.ab_test_btn.text() == "A/B test sound (obvious)"
 
 
-def test_live_ab_test_switches_music_between_eq_and_flat(qtbot, monkeypatch):
+def test_live_ab_test_switches_music_in_place_without_restart(qtbot, monkeypatch):
     window, backend = _window(qtbot, monkeypatch)
     window.profile.name = "Music"
     window.sliders[5].setValue(6)
     window.apply_btn.click()
+    applied_after_apply = len(backend.applied)
 
     window._toggle_live_ab_test()
 
     assert window._ab_test_active is True
     assert window.live_ab_btn.text() == "Stop live A/B (restore)"
-    assert backend.applied[-1].name.endswith("[A/B YOUR EQ]")
-    assert backend.applied[-1].graphic_gains[5] == 6.0
+    # YOUR EQ is the profile the engine is already running: first phase only
+    # confirms/normalises the live controls, with no restart.
+    assert len(backend.live_calls) == 1
+    assert backend.live_calls[0][1] is False
+    assert len(backend.applied) == applied_after_apply
     assert not window.ab_banner.isHidden()
     assert "YOUR EQ" in window.ab_banner.text()
     assert "switching to FLAT (no EQ)" in window.ab_banner.text()
+    assert "(no restart)" in window.ab_banner.text()
     assert "A/B TEST RUNNING" in window.apo_status.text()
 
-    # Next live step (what the 5 s timer calls) applies the flat profile.
+    # Next live step (what the 5 s timer calls) updates the running engine in place
+    # to flat: no engine restart means the music keeps playing without a gap.
     window._ab_test_timer.stop()
     window._pw_ab_live_step()
-    assert backend.applied[-1].name.endswith("[A/B FLAT]")
-    assert backend.applied[-1].graphic_gains == [0.0] * 10
-    assert backend.applied[-1].preamp_db == 0.0
+    assert len(backend.applied) == applied_after_apply  # no apply/restart happened
+    assert len(backend.live_calls) == 2
+    profile, flat = backend.live_calls[-1]
+    assert profile.name == "Music" and flat is True
+    assert backend.running is True  # engine was never stopped
     assert "now playing your music with FLAT (no EQ)" in window.ab_banner.text()
     assert "switching to YOUR EQ" in window.ab_banner.text()
+    assert "(no restart)" in window.ab_banner.text()
 
-    # One more step goes back to the user's EQ.
+    # One more step goes back to the user's EQ in place.
     window._ab_test_timer.stop()
     window._pw_ab_live_step()
-    assert backend.applied[-1].name.endswith("[A/B YOUR EQ]")
+    assert len(backend.applied) == applied_after_apply
+    assert backend.live_calls[-1][1] is False
 
+    # Stopping also restores in place (no restart gap) and resets the UI.
     window._toggle_live_ab_test()
     assert window._ab_test_active is False
+    assert len(backend.applied) == applied_after_apply
+    assert backend.live_calls[-1][1] is False
+    assert len(backend.live_calls) == 4  # eq, flat, eq, restore
+    assert window.live_ab_btn.text() == "Live A/B (your music)"
+    assert "A/B test ended" in window.ab_banner.text()
+
+
+def test_live_ab_test_falls_back_to_restarting_apply(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+    window.profile.name = "Music"
+    window.sliders[5].setValue(6)
+    window.apply_btn.click()
+    backend.live_fail = "pw-cli is not installed"
+
+    window._toggle_live_ab_test()
+    window._ab_test_timer.stop()
+    window._pw_ab_live_step()
+
+    assert backend.applied[-1].name.endswith("[A/B FLAT]")
+    assert backend.applied[-1].graphic_gains == [0.0] * 10
+    assert "(no restart)" not in window.ab_banner.text()
+
+    window._toggle_live_ab_test()
+
     assert backend.applied[-1].name == "Music"
     assert backend.applied[-1].graphic_gains[5] == 6.0
-    assert window.live_ab_btn.text() == "Live A/B (your music)"
+    assert window._ab_test_active is False
 
 
 def test_ab_test_restores_engine_profile_even_if_editor_differs(qtbot, monkeypatch):

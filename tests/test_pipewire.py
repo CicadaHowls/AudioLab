@@ -720,3 +720,65 @@ def test_verify_pipewire_effect_restores_after_capture_failure(monkeypatch):
     assert saved["profile_dict"]["name"] == "Personal"
     assert saved["preamp_db"] == -2.0
     assert pipewire.get_pipewire_status()["running"] is True
+
+
+def test_set_running_eq_updates_band_gains_and_volume_in_place(monkeypatch):
+    state, _ = _install_fake_service(monkeypatch)
+    profile = EqualizerProfile(
+        "Music", "arctis_nova_7",
+        [2.0, 0.0, 0.0, 0.0, 0.0, -12.0, 0.0, 0.0, 0.0, 0.0],
+        preamp_db=-2.0,
+    )
+    pipewire.apply_profile(profile)
+    state["commands"].clear()
+
+    flat = pipewire.set_running_eq(profile, flat=True)
+
+    commands = state["commands"]
+    # Only pw-cli set-param calls: no restart, no service change, no apply.
+    assert all(command[0] == "pw-cli" for command in commands)
+    assert len(commands) == 2
+    band_command, volume_command = commands
+    assert band_command[:3] == ("pw-cli", "set-param", "107")  # audiolab.eq_input (controls)
+    assert band_command[3] == "Props"
+    assert '"band_1:Gain" 0.0' in band_command[4] and '"band_2:Gain" 0.0' in band_command[4]
+    assert volume_command[:3] == ("pw-cli", "set-param", "108")  # audiolab.eq_output (volume)
+    assert volume_command[4] == "{ volume = 1.258925 }"  # cancels the -2 dB engine preamp
+    assert flat["ok"] is True and flat["flat"] is True
+    assert flat["bands"] == 2
+    assert flat["preamp_db"] == -2.0
+    assert flat["target_preamp_db"] == 0.0
+    assert flat["output_volume"] == 1.258925
+    assert pipewire.get_pipewire_status()["running"] is True
+
+    state["commands"].clear()
+    eq = pipewire.set_running_eq(profile, flat=False)
+
+    band_command, volume_command = state["commands"]
+    assert '"band_1:Gain" 2.0' in band_command[4] and '"band_2:Gain" -12.0' in band_command[4]
+    assert volume_command[4] == "{ volume = 1.0 }"
+    assert eq["output_volume"] == 1.0
+    assert eq["flat"] is False
+
+
+def test_set_running_eq_requires_running_engine(monkeypatch):
+    _install_fake_service(monkeypatch)
+    profile = EqualizerProfile("Music", "arctis_nova_7", [1.0] + [0.0] * 9)
+
+    with pytest.raises(pipewire.PipeWireError, match="not running"):
+        pipewire.set_running_eq(profile, flat=True)
+
+
+def test_set_running_eq_requires_pw_cli(monkeypatch):
+    _install_fake_service(monkeypatch)
+    profile = EqualizerProfile("Music", "arctis_nova_7", [1.0] + [0.0] * 9)
+    pipewire.apply_profile(profile)
+    real_which = pipewire.shutil.which
+
+    def without_pw_cli(tool):
+        return None if tool == "pw-cli" else real_which(tool)
+
+    monkeypatch.setattr(pipewire.shutil, "which", without_pw_cli)
+
+    with pytest.raises(pipewire.PipeWireError, match="pw-cli is not installed"):
+        pipewire.set_running_eq(profile, flat=True)

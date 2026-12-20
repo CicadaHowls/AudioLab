@@ -123,6 +123,7 @@ class AudioLabWindow(QMainWindow):
         self._ab_test_ticks = 0
         self._ab_test_mode = "tone"
         self._ab_test_phase = None
+        self._ab_live_inplace = False
         self._ab_tone_proc = None
         self._ab_next_switch = None
         self._ab_switch_label = ""
@@ -987,10 +988,9 @@ class AudioLabWindow(QMainWindow):
             if self._ab_test_mode == mode:
                 self._stop_pipewire_ab_test()
                 return
-            # Switching mode mid-test: keep the original profile to restore.
-            restore = self._ab_test_restore_profile
-            self._cancel_ab_test_runtime()
-            self._ab_test_restore_profile = restore
+            # Switching mode mid-test: end the current test cleanly (restores
+            # the engine and the profile) before starting the other mode.
+            self._stop_pipewire_ab_test()
         self._start_pipewire_ab_test(mode)
 
     def _set_ab_message(self, text: str, level: str = "warn"):
@@ -1051,6 +1051,7 @@ class AudioLabWindow(QMainWindow):
         self._ab_countdown_timer.stop()
         self._ab_next_switch = None
         self._ab_test_phase = None
+        self._ab_live_inplace = False
         if self._ab_tone_proc is not None:
             proc = self._ab_tone_proc
             self._ab_tone_proc = None
@@ -1104,6 +1105,7 @@ class AudioLabWindow(QMainWindow):
         self._ab_test_active = True
         self._ab_test_ticks = 0
         self._ab_test_phase = None
+        self._ab_live_inplace = False
         self._ab_next_switch = None
         if hasattr(self, "ab_test_btn"):
             self.ab_test_btn.setText("Stop A/B test (restore)")
@@ -1168,14 +1170,34 @@ class AudioLabWindow(QMainWindow):
             f"playing a 1 kHz tone through {state}. Click 'Stop A/B test' to restore your profile.", "active")
         self._play_ab_tone()
 
+    def _pw_ab_apply_live(self, flat: bool) -> str | None:
+        """Switch the running engine between YOUR EQ and FLAT; return the mode used.
+
+        Preferred: update the running engine's band gains in place (no restart,
+        so the music keeps playing without a gap). If PipeWire controls are
+        unavailable, fall back to applying a test profile (restarts the engine).
+        """
+        base = self._ab_test_restore_profile or self.profile
+        try:
+            pipewire_backend.set_running_eq(base, flat=flat)
+            self._ab_live_inplace = True
+            return "in_place"
+        except Exception:
+            pass
+        candidate = self._ab_test_profile(not flat)
+        if not self._apply_pipewire(announce=False, profile=candidate):
+            return None
+        self._ab_live_inplace = False
+        return "restart"
+
     def _pw_ab_live_step(self):
         """Apply the next live phase (your EQ <-> flat) and schedule the next switch."""
         if not self._ab_test_active or self._ab_test_mode != "live":
             return
         phase = self._ab_test_phase or "eq"
         obvious = phase == "eq"
-        candidate = self._ab_test_profile(obvious)
-        if not self._apply_pipewire(announce=False, profile=candidate):
+        mode = self._pw_ab_apply_live(phase != "eq")
+        if mode is None:
             self._abort_pipewire_ab_test("A/B test could not apply the test profile to the PipeWire engine.")
             return
         self._ab_test_ticks += 1
@@ -1186,19 +1208,22 @@ class AudioLabWindow(QMainWindow):
         self._ab_test_phase = "flat" if obvious else "eq"
         self._ab_switch_label = "FLAT (no EQ)" if obvious else "YOUR EQ"
         self._ab_next_switch = time.monotonic() + self.AB_LIVE_INTERVAL_MS / 1000.0
-        self._update_ab_countdown()
+        self._update_ab_countdown(mode)
         self._ab_countdown_timer.start()
         self._ab_test_timer.start(self.AB_LIVE_INTERVAL_MS)
 
-    def _update_ab_countdown(self):
+    def _update_ab_countdown(self, mode: str | None = None):
         if not self._ab_test_active or self._ab_test_mode != "live" or self._ab_next_switch is None:
             self._ab_countdown_timer.stop()
             return
         remaining = max(0, int(round(self._ab_next_switch - time.monotonic())))
         current = "FLAT (no EQ)" if self._ab_test_phase == "eq" else "YOUR EQ"
+        if mode is None:
+            mode = "in_place" if self._ab_live_inplace else "restart"
+        seamless = " (no restart)" if mode == "in_place" else ""
         self._set_ab_message(
             f"A/B TEST RUNNING (live): now playing your music with {current} - switching to "
-            f"{self._ab_switch_label} in {remaining} s. Click 'Stop live A/B' to restore your profile.", "active")
+            f"{self._ab_switch_label} in {remaining} s{seamless}. Click 'Stop live A/B' to restore your profile.", "active")
 
     def _on_ab_timer(self):
         if self._pipewire:
@@ -1215,13 +1240,23 @@ class AudioLabWindow(QMainWindow):
         self._set_persistent_status("error" if not restored else "warn", message + tail)
 
     def _stop_pipewire_ab_test(self):
+        in_place = self._ab_live_inplace
         self._cancel_ab_test_runtime()
         restore = self._ab_test_restore_profile
         self._ab_test_restore_profile = None
         if restore is None:
             self._set_ab_message("")
             return
-        if self._apply_pipewire(announce=False, profile=restore):
+        restored_ok = False
+        if in_place:
+            # Live A/B changed the running engine in place; undo that without
+            # restarting it (and without interrupting the music).
+            try:
+                pipewire_backend.set_running_eq(restore, flat=False)
+                restored_ok = True
+            except Exception:
+                restored_ok = False
+        if restored_ok or self._apply_pipewire(announce=False, profile=restore):
             self._set_ab_message(f"A/B test ended - restored '{restore.name}'.", "done")
             self._refresh_pipewire_status("A/B test ended; profile restored")
             QTimer.singleShot(8000, self._hide_ab_message_if_idle)
