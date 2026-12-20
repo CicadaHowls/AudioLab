@@ -1,11 +1,13 @@
-# Linux PipeWire Backend (Phase 2, milestone 1)
+# Linux PipeWire Backend (Phase 2)
 
-**Status:** first usable backend milestone; CLI + library are working, PySide6 UI wiring is next.
+**Status:** backend, systemd user service and the Linux UI path are implemented and
+covered by tests; waiting for real-headset validation before EasyEffects is retired.
 **Engine:** PipeWire `libpipewire-module-filter-chain` (no EasyEffects dependency, no root daemon).
-**Code:** [`src/audiolab/integrations/pipewire.py`](../src/audiolab/integrations/pipewire.py)
-**Tests:** [`tests/test_pipewire.py`](../tests/test_pipewire.py)
+**Code:** [`src/audiolab/integrations/pipewire.py`](../src/audiolab/integrations/pipewire.py),
+[`src/audiolab/services/audio_backend.py`](../src/audiolab/services/audio_backend.py)
+**Tests:** [`tests/test_pipewire.py`](../tests/test_pipewire.py), [`tests/test_pipewire_ui.py`](../tests/test_pipewire_ui.py)
 
-## What this milestone does
+## What this backend does
 
 - Converts an existing `EqualizerProfile` (10 graphic bands, enabled parametric
   peaking bands, preamp) into a validated `NativeEngineConfig`.
@@ -14,42 +16,68 @@
     parametric bands use their own Q);
   - a `bq_raw` gain node for preamp (`b0 = 10^(preamp_db/20)`), so the graph
     stays one-input/one-output per channel and PipeWire duplicates it for stereo;
-  - an `Audio/Sink` input named `audiolab.eq_input`, which applications play into;
+  - an `Audio/Sink` input named `audiolab.eq_input` ("AudioLab Equalizer"), which
+    applications play into;
   - a passive output stream named `audiolab.eq_output`, pinned to the sink that
     was default before applying (avoids a feedback loop when AudioLab's sink
     becomes default).
-- Runs the graph as a normal user process: `pipewire -c <generated config>`.
 - `apply_profile()` starts/replaces the engine, waits for both nodes, and (by
   default) makes `audiolab.eq_input` the default sink so new audio goes through it.
-- `bypass_engine()` stops the engine and restores the previous default sink, but
-  only if AudioLab's sink is still the active default.
+- `bypass_engine()` stops the engine, disables the service, and restores the
+  previous default sink, but only if AudioLab's sink is still the active default.
 - On any apply failure (early process exit, node timeout, default switch
-  failure) the process is terminated, the default is restored if it was changed,
-  and `PipeWireError` is raised with the engine log tail when useful.
-- State is tracked in `~/.config/AudioLab/pipewire/state.json`; stale/orphan
-  engine processes started from AudioLab's generated config are also found by
-  scanning `/proc` on the next apply or bypass.
+  failure) the engine is stopped/disabled, the default is restored if it was
+  changed, state is cleared, and `PipeWireError` is raised with the engine log
+  tail when useful.
 - Does not write to `~/.config/pipewire` or `/etc`; no root is required.
+
+### systemd user service mode
+
+When a systemd user manager is reachable (the normal case on a Linux desktop
+session), the engine is hosted by the user unit `audiolab-eq.service` instead of
+a direct child process:
+
+- `apply_profile()` writes the unit, runs `daemon-reload`, `enable` and
+  `restart`, then records the unit's live `MainPID` in `state.json`.
+- `ExecStart` runs `pipewire -c <generated config>`; a generated `ExecStartPost`
+  hook (`python -m audiolab.integrations.pipewire poststart`) re-selects
+  AudioLab's sink as the default after a start (e.g. at login), but only when
+  the state says the profile should be default and the current default is still
+  the previous device, the engine target, or AudioLab's sink — it never
+  overrides a device the user picked later.
+- The unit is `PartOf=pipewire.service`, so it restarts with PipeWire.
+- `bypass_engine()` runs `disable --now`: a bypassed engine stays off after the
+  next login until the user applies a profile again.
+- `AUDIOLAB_PIPEWIRE_NO_SERVICE=1` (or `use_service=False`, or CLI `--no-service`)
+  forces the direct child-process mode, which is also what tests use.
 
 ## Generated files
 
-Paths follow AudioLab's existing config root (on Linux, `~/.config/AudioLab`):
+Engine files follow AudioLab's config root (on Linux `~/.config/AudioLab`); the
+unit follows `$XDG_CONFIG_HOME` (default `~/.config`):
 
 | File | Purpose |
 |---|---|
-| `pipewire/audiolab-eq.conf` | Complete generated config passed to `pipewire -c`. Overwritten on each apply/bypass-safe apply. |
-| `pipewire/state.json` | PID, profile, previous default sink, output target, apply time. Removed on bypass. |
-| `pipewire/engine.log` | Engine process output/errors (header added by AudioLab). |
+| `pipewire/audiolab-eq.conf` | Complete generated config passed to `pipewire -c`. Overwritten on each apply. |
+| `pipewire/state.json` | PID (unit `MainPID` in service mode), mode, profile, previous default sink, output target, make-default flag, apply time. Removed on bypass and on failed apply. |
+| `pipewire/engine.log` | Engine output/errors (unit `StandardOutput`/`StandardError` append here in service mode). |
+| `systemd/user/audiolab-eq.service` | Generated systemd user unit (service mode only). |
 
 ## Requirements
 
 - Linux with PipeWire and WirePlumber (tested on PipeWire 1.6.12 / Fedora 45 KDE).
 - `pipewire`, `pw-dump`, `wpctl` on `PATH` (`pw-cli`, `pw-link` are optional
-  diagnostics). `pw-cli` is only used manually for troubleshooting, not by the
-  backend.
+  diagnostics). `systemctl` is used when available.
 - Python 3.11+; the backend module itself uses only the standard library.
-  Running the existing test suite needs `numpy` and `pytest` (and PySide6 only
-  for the UI/Qt tests).
+  Running the existing test suite needs `numpy`, `pytest` and (for UI tests)
+  `PySide6` + `pytest-qt`.
+
+## Backend selection
+
+`audiolab.services.audio_backend.audio_backend()` returns `pipewire` on Linux
+and `apo` elsewhere. Set `AUDIOLAB_BACKEND=apo|pipewire` to override (the test
+suite pins `apo` so the Windows/Equalizer APO tests keep running on Linux, and
+the PipeWire UI tests opt in to `pipewire`).
 
 ## CLI usage
 
@@ -74,12 +102,16 @@ PYTHONPATH=src .venv/bin/python -m audiolab.integrations.pipewire apply my-profi
 #   --no-default              start the engine but do not switch the default sink
 #   --target-sink SINK_NAME   pin processed audio to a specific sink
 #   --wait SECONDS            node wait timeout (default 5)
+#   --no-service              run a direct child process instead of the user service
 
 # Show status:
 PYTHONPATH=src .venv/bin/python -m audiolab.integrations.pipewire status
 
-# Stop the engine and restore the previous default sink:
+# Stop the engine, disable the service and restore the previous default sink:
 PYTHONPATH=src .venv/bin/python -m audiolab.integrations.pipewire bypass
+
+# systemd hook (run by the unit itself):
+PYTHONPATH=src .venv/bin/python -m audiolab.integrations.pipewire poststart
 ```
 
 An exported AudioLab profile JSON looks like:
@@ -102,10 +134,44 @@ Apply notes:
   stay on that sink until moved or restarted — move their output to
   **AudioLab Equalizer** if you want them equalized.
 - The engine output is pinned to the sink that was default before AudioLab was
-  applied. If you later change hardware sinks in KDE, re-run `apply` so the
-  engine picks up the new target.
-- Applying a new profile replaces the engine process; expect a brief gap on
-  AudioLab's virtual sink while it restarts.
+  applied. If you later change hardware sinks in KDE, re-apply so the engine
+  picks up the new target.
+- Applying a new profile restarts the engine (service `restart` or a replaced
+  child process); expect a brief gap on AudioLab's virtual sink.
+- In service mode, `systemctl --user status audiolab-eq.service` and
+  `journalctl --user -u audiolab-eq.service` are the first troubleshooting stops;
+  the engine log is at `pipewire/engine.log`.
+
+## Linux UI
+
+`AudioLabWindow` uses the PipeWire backend when `uses_pipewire()` is true:
+
+- **Apply to PipeWire** applies the current profile through the engine (service
+  mode when available) and reports the target device and EQ sink.
+- **Bypass EQ / Restore EQ** stops the engine and returns audio to the real
+  device; Restore re-applies the saved profile. A failed restore keeps the
+  Restore button and the saved profile so it can be retried.
+- **Status** (refreshed every 5 s) shows engine state, mode, profile, output
+  target, whether AudioLab's sink is the default, and a service-not-enabled
+  warning. A failed apply is shown in the error colour with the `PipeWireError`
+  message.
+- **Troubleshooting** lists the engine config/log/unit paths with an "Open
+  engine folder" button, a PipeWire engine box, and diagnostics that report
+  tool availability, engine state, default-sink state, missed service enable,
+  and recent engine log lines when the engine is down. "Export diagnostics
+  report" writes `pipewire_status` instead of `apo_status`.
+- **A/B test sound (obvious)** applies a +12 dB @ 1 kHz test profile through
+  the engine and restores the saved profile on the next click (the PipeWire
+  engine cannot switch profiles without a restart, so there is no timed
+  alternation).
+- **Auto-apply changes** re-applies the profile to the engine (debounced);
+  it pauses during bypass and A/B. **Auto-switch game EQ** matches saved game
+  profiles against running process names (on Linux read from `/proc`, so
+  `game.exe` and extensionless names both work) and applies/restores them
+  through the engine.
+- Windows-only controls are hidden on Linux: APO measure/history, APO target
+  pattern and files boxes, Start with Windows, native engine export, Export APO
+  config.
 
 ## Python API
 
@@ -120,39 +186,45 @@ from audiolab.integrations.pipewire import (
     render_filter_chain,
 )
 
-status = apply_profile(profile)            # make AudioLab sink default
+status = apply_profile(profile)            # service mode when systemd --user works
+status = apply_profile(profile, use_service=False)  # direct child process
 config = render_filter_chain(profile)      # pure rendering, no side effects
-status = get_pipewire_status()
-bypass_engine()                            # stop + restore previous default
+status = get_pipewire_status()             # includes mode/service_active/service_enabled/target_sink
+bypass_engine()                            # disable service + stop + restore previous default
 ```
 
-For a flat/bypass profile while keeping the sink alive, pass
+For a flat profile while keeping the sink alive, pass
 `make_flat_profile(profile)` to `apply_profile()`.
 
 ## Verification performed
 
-- Unit tests: `PYTHONPATH=src .venv/bin/python -m pytest tests/test_pipewire.py -q`
-  covers rendering, validation, preamp math, target pinning, default-sink
-  parsing, apply/reapply/bypass lifecycle, failure rollback and missing-tool
-  behavior (14 tests).
-- Existing portable tests (`test_profiles`, `test_dsp`, `test_native_contract`,
-  `test_native_bridge`, `test_apo`) still pass: 27 tests.
+- Unit tests: `tests/test_pipewire.py` (19 tests) covers rendering, validation,
+  preamp math, target pinning, default-sink parsing, apply/reapply/bypass
+  lifecycle, failure rollback, missing-tool behavior, and the fake systemd
+  service lifecycle (enable/restart/disable, MainPID tracking, poststart rules).
+- UI tests: `tests/test_pipewire_ui.py` (9 tests) drives `AudioLabWindow` on
+  the PipeWire backend with an in-memory engine: apply, apply failure, bypass +
+  restore, restore failure, diagnostics, A/B test, auto-apply, game auto-switch.
+- Full suite on Linux (offscreen Qt, `AUDIOLAB_BACKEND=apo` for the Windows
+  tests): 113 passed. `tests/conftest.py` isolates `APPDATA`/`XDG_CONFIG_HOME`
+  and stubs informational message boxes so headless runs never block.
 - Live smoke test on PipeWire 1.6.12 with a temporary null sink (default sink
   left untouched): profile preamp -6 dB + +6 dB peaking at 1 kHz, Q 1.
   - 1 kHz input amplitude 0.1 → measured output 0.1000 (≈ 0 dB net: -6 dB preamp + 6 dB band)
   - 100 Hz input amplitude 0.1 → measured output 0.0503 (≈ -6 dB preamp, band negligible)
   - `bypass` stopped the engine and removed both AudioLab nodes; default sink stayed unchanged.
+- Live read-only smoke of the Linux UI on the real session: window builds on
+  the PipeWire backend, status reports the real default sink, and diagnostics
+  list available tools and the stopped engine.
 
 ## Not in this milestone / next steps
 
-- **PySide6 UI integration:** the app still presents the Windows/Equalizer APO
-  flow. Linux should show PipeWire status, Apply/Bypass, profile selection and
-  target/default info without importing Windows-only paths.
+- **Real-headset validation** on the Arctis Nova 7 (game/Discord/Spotify/browser,
+  bypass, USB hotplug, profile change while playing, logout/login restart),
+  then retiring EasyEffects.
 - **Live profile updates** without restarting the filter-chain process.
 - **Device picker** for output targets in the UI (CLI `--target-sink` exists).
 - **Per-app routing / moving existing streams** to the AudioLab sink.
 - **Linux measurement/loopback diagnostics** to replace the Windows WASAPI
-  capture helper.
-- **Autostart/restore on login** as a systemd user service (currently the
-  engine is started on demand and does not survive a logout unless restarted).
+  capture helper (and real-time A/B alternation without restarts).
 - **Formats other than stereo** (currently fixed 2-channel `FL FR`).
