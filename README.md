@@ -4,6 +4,8 @@ AudioLab is a Windows desktop equalizer for headphones (starting with SteelSerie
 
 **Current mode (v0.8.1 bridge):** system-wide EQ is applied through an **Equalizer APO** bridge (temporary). The long-term goal is a self-contained native Windows system-wide EQ with no Equalizer APO dependency.
 
+**Linux (Phase 2, in progress):** a native **PipeWire filter-chain backend** now renders AudioLab profiles, applies/bypasses them safely, and has a headless CLI; UI wiring is next. See [`docs/linux-pipewire-backend.md`](docs/linux-pipewire-backend.md).
+
 ## What it does
 
 - **10-band graphic EQ** (+/-12 dB) with preamp/output gain, Auto headroom, clipping-risk warning, and Bypass/Restore.
