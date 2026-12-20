@@ -259,7 +259,8 @@ def render_filter_chain(
     not modify the user's PipeWire configuration directory.
     """
     config = profile if isinstance(profile, NativeEngineConfig) else NativeEngineConfig.from_profile(profile)
-    active_bands = config.active_bands()
+    active_bands = config.rendered_bands()
+    active_count = len(config.active_bands())
     preamp_linear = 10.0 ** (config.preamp_db / 20.0)
     profile_label = " ".join(str(config.profile_name).splitlines()).strip() or "Unnamed"
 
@@ -304,7 +305,7 @@ def render_filter_chain(
 # whenever a profile is applied or bypassed.
 # Profile: {profile_label}
 # Preamp: {_format_number(config.preamp_db)} dB
-# Active peaking bands: {len(active_bands)}
+# Active peaking bands: {active_count}
 
 context.properties = {{
     log.level = 2
@@ -442,6 +443,51 @@ def _find_node(dump: list[dict[str, Any]], name: str, media_class: str | None = 
 
 def _find_sink_by_name(dump: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
     return _find_node(dump, name, "Audio/Sink")
+
+
+def list_output_devices(dump: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Return the output devices (hardware/virtual sinks) a profile can target.
+
+    AudioLab's own EQ sink is excluded.  The current hardware default (when
+    AudioLab is not the default) is listed first, then the rest by description.
+    """
+    dump = _pw_dump() if dump is None else dump
+    default = get_default_sink(dump)
+    devices: list[dict[str, Any]] = []
+    for obj in dump:
+        entry = _node_entry(obj)
+        if entry is None or entry["media_class"] != "Audio/Sink":
+            continue
+        if entry["name"] == ENGINE_INPUT_NODE:
+            continue
+        devices.append({
+            "id": entry["id"],
+            "name": entry["name"],
+            "description": str(entry["description"]),
+            "is_default": entry["name"] == default,
+        })
+    devices.sort(key=lambda device: (not device["is_default"], device["description"].lower(), device["name"]))
+    return devices
+
+
+def _stream_link_targets(dump: list[dict[str, Any]], node_id: int) -> set[str]:
+    """Node names that ``node_id`` currently sends audio to."""
+    node_names = {
+        int(entry["id"]): str(entry["name"])
+        for entry in (_node_entry(obj) for obj in dump)
+        if entry is not None and entry.get("id") is not None
+    }
+    targets: set[str] = set()
+    for obj in dump:
+        if obj.get("type") != "PipeWire:Interface:Link":
+            continue
+        info = obj.get("info") or {}
+        if info.get("output-node-id") != node_id:
+            continue
+        peer = node_names.get(info.get("input-node-id"))
+        if peer:
+            targets.add(peer)
+    return targets
 
 
 # ---------------------------------------------------------------------------
@@ -870,6 +916,13 @@ def apply_profile(
     if output_target == ENGINE_INPUT_NODE:
         raise PipeWireError("AudioLab's own sink cannot be used as the engine output target.")
 
+    in_place = _try_apply_in_place(
+        profile, config, previous_state=previous_state, dump=dump,
+        output_target=output_target, current_default=current_default, make_default=make_default,
+    )
+    if in_place is not None:
+        return in_place
+
     unit_path = engine_unit_path()
     # Replace any running AudioLab engine (service or direct process, including
     # an orphan whose state file was lost) without restoring the old default;
@@ -911,6 +964,10 @@ def apply_profile(
         "target_sink": output_target,
         "make_default": bool(make_default),
         "applied_at": datetime.now().isoformat(timespec="seconds"),
+        # Laid down at engine launch; runtime preamp changes are compensated
+        # through the playback stream volume (see _try_apply_in_place).
+        "engine_preamp_db": config.preamp_db,
+        "bands_layout": [list(item) for item in config.band_layout()],
     }
 
     proc: subprocess.Popen | None = None
@@ -989,6 +1046,146 @@ def apply_profile(
     return status
 
 
+def _write_running_eq_controls(
+    config: NativeEngineConfig,
+    *,
+    gain_override: float | None,
+    target_volume: float,
+    input_node_id: int,
+    output_node_id: int,
+) -> None:
+    """Push band gains and playback-stream volume to the running engine."""
+
+    def value_for(band: NativeFilterBand) -> float:
+        if gain_override is not None:
+            return gain_override
+        return float(band.gain_db)
+
+    controls = [
+        (f"band_{index}:Gain", value_for(band))
+        for index, band in enumerate(config.rendered_bands(), start=1)
+    ]
+    if controls:
+        items = " ".join(
+            f'"{name}" {json.dumps(round(float(value), 6))}' for name, value in controls
+        )
+        _run_command(
+            ["pw-cli", "set-param", str(input_node_id), "Props", "{ params = [ " + items + " ] }"],
+            timeout=5.0,
+        )
+    _run_command(
+        ["pw-cli", "set-param", str(output_node_id), "Props",
+         "{ volume = " + json.dumps(round(float(target_volume), 6)) + " }"],
+        timeout=5.0,
+    )
+
+
+def _try_apply_in_place(
+    profile: EqualizerProfile | NativeEngineConfig,
+    config: NativeEngineConfig,
+    *,
+    previous_state: dict[str, Any],
+    dump: list[dict[str, Any]],
+    output_target: str | None,
+    current_default: str | None,
+    make_default: bool,
+) -> dict[str, Any] | None:
+    """Update a running engine's EQ without restarting it when possible.
+
+    Returns the new status on success, or ``None`` when a full (restarting)
+    apply is needed: engine not running, different output target, a different
+    filter layout (number/frequency of bands), an unavailable band control
+    interface, a preamp change that cannot be compensated through the stream
+    volume, or a broken/foreign output link.
+    """
+    if not previous_state.get("profile_dict"):
+        return None
+    if previous_state.get("target_sink") != output_target:
+        return None
+    try:
+        running_layout = [list(item) for item in previous_state.get("bands_layout") or []]
+    except TypeError:
+        return None
+    if running_layout != [list(item) for item in config.band_layout()]:
+        return None
+    engine_preamp = previous_state.get("engine_preamp_db")
+    if not isinstance(engine_preamp, (int, float)):
+        engine_preamp = previous_state.get("preamp_db")
+    if not isinstance(engine_preamp, (int, float)):
+        return None
+    volume = 10.0 ** ((config.preamp_db - float(engine_preamp)) / 20.0)
+    if not 0.0 < volume <= 10.0:  # PipeWire stream volume parameter max is 10.0 (+20 dB)
+        return None
+    status = get_pipewire_status()
+    if not status.get("running"):
+        return None
+    if not shutil.which("pw-cli"):
+        return None
+    input_node = _find_node(dump, ENGINE_INPUT_NODE, "Audio/Sink")
+    output_node = _find_node(dump, ENGINE_OUTPUT_NODE)
+    if input_node is None or output_node is None:
+        return None
+    try:
+        input_id = int(input_node["id"])
+        output_id = int(output_node["id"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if output_target:
+        targets = _output_link_targets(dump, ENGINE_OUTPUT_NODE)
+        if targets != {output_target}:
+            return None
+    if make_default and current_default != ENGINE_INPUT_NODE:
+        try:
+            _run_command(["wpctl", "set-default", str(input_id)], timeout=10.0)
+            _wait_for_default_sink(ENGINE_INPUT_NODE, min(2.0, ENGINE_START_TIMEOUT))
+        except PipeWireError:
+            return None
+    try:
+        _write_running_eq_controls(
+            config, gain_override=None, target_volume=volume,
+            input_node_id=input_id, output_node_id=output_id,
+        )
+    except PipeWireError:
+        return None
+
+    config_path_file = engine_config_path()
+    _atomic_write_text(
+        config_path_file,
+        render_filter_chain(config, target_sink=output_target if output_target else None),
+    )
+    state = dict(previous_state)
+    state.update({
+        "config_path": str(config_path_file),
+        "profile": config.profile_name,
+        "profile_dict": profile.to_dict() if isinstance(profile, EqualizerProfile) else None,
+        "device_id": config.device_id,
+        "preamp_db": config.preamp_db,
+        "active_bands": len(config.active_bands()),
+        "make_default": bool(state.get("make_default") or make_default),
+        "applied_at": datetime.now().isoformat(timespec="seconds"),
+        "in_place": True,
+    })
+    if state.get("mode") == "service":
+        try:
+            _atomic_write_text(engine_unit_path(), render_service_unit(config.profile_name))
+        except OSError:
+            pass
+        try:
+            _atomic_write_text(
+                engine_log_path(),
+                f"# AudioLab PipeWire engine started {previous_state.get('applied_at') or 'earlier'}\n"
+                f"# Profile: {config.profile_name} (systemd user service, updated in place)\n"
+                f"# Service log: journalctl --user -u {ENGINE_UNIT_NAME}\n",
+            )
+        except OSError:
+            pass
+    _save_state(state)
+    updated = get_pipewire_status()
+    updated["ok"] = True
+    updated["in_place"] = True
+    return updated
+
+
 def bypass_engine() -> dict[str, Any]:
     """Stop the AudioLab engine and restore the sink that was default before."""
     if not pipewire_available():
@@ -1041,6 +1238,9 @@ def get_pipewire_status() -> dict[str, Any]:
         "is_default_sink": False,
         "input_node_present": False,
         "output_node_present": False,
+        "target_present": None,
+        "output_link_targets": [],
+        "output_linked": False,
         "nodes": [],
     }
     if not available:
@@ -1057,6 +1257,12 @@ def get_pipewire_status() -> dict[str, Any]:
     result["output_node_present"] = output_node is not None
     result["is_default_sink"] = result["default_sink"] == ENGINE_INPUT_NODE
     result["nodes"] = [node for node in (input_node, output_node) if node is not None]
+    target_sink = result["target_sink"]
+    if running and target_sink:
+        result["target_present"] = _find_sink_by_name(dump, str(target_sink)) is not None
+        targets = _stream_link_targets(dump, int(output_node["id"])) if output_node and output_node.get("id") is not None else set()
+        result["output_link_targets"] = sorted(targets)
+        result["output_linked"] = target_sink in targets
     return result
 
 
@@ -1169,7 +1375,7 @@ def set_running_eq(profile: EqualizerProfile, *, flat: bool = False) -> dict[str
     if not status.get("running"):
         raise PipeWireError("AudioLab's PipeWire engine is not running.")
     config = NativeEngineConfig.from_profile(profile)
-    bands = config.active_bands()
+    bands = config.rendered_bands()
     target_preamp = 0.0 if flat else config.preamp_db
     output_volume = 10.0 ** ((target_preamp - config.preamp_db) / 20.0)
     dump = _pw_dump()
@@ -1206,6 +1412,182 @@ def set_running_eq(profile: EqualizerProfile, *, flat: bool = False) -> dict[str
         "input_node_id": int(input_node["id"]),
         "output_node_id": int(output_node["id"]),
     }
+
+
+def _parse_pactl_sink_inputs(text: str) -> list[dict[str, Any]]:
+    """Parse ``pactl list sink-inputs`` into index/node-id records."""
+    records: list[dict[str, Any]] = []
+    for block in text.split("Sink Input #")[1:]:
+        lines = block.splitlines()
+        index = lines[0].strip()
+        node_id: int | None = None
+        name: str | None = None
+        for line in lines[1:]:
+            stripped = line.strip()
+            if stripped.startswith("object.id ="):
+                raw = stripped.split("=", 1)[1].strip().strip('"')
+                if raw.isdigit():
+                    node_id = int(raw)
+            elif stripped.startswith("media.name =") and name is None:
+                name = stripped.split("=", 1)[1].strip().strip('"')
+        if index.isdigit() and node_id is not None:
+            records.append({"index": index, "node_id": node_id, "name": name or f"stream {node_id}"})
+    return records
+
+
+def _node_ports(dump: list[dict[str, Any]], node_id: int) -> list[dict[str, Any]]:
+    """Return the ports belonging to ``node_id`` in pw-dump order."""
+    ports: list[dict[str, Any]] = []
+    for obj in dump:
+        if obj.get("type") != "PipeWire:Interface:Port":
+            continue
+        info = obj.get("info") or {}
+        props = info.get("props") or {}
+        try:
+            owner = int(props.get("node.id"))
+        except (TypeError, ValueError):
+            continue
+        if owner != node_id:
+            continue
+        ports.append({
+            "id": obj.get("id"),
+            "name": str(props.get("port.name") or ""),
+            "direction": props.get("port.direction") or info.get("direction"),
+        })
+    return ports
+
+
+def _link_streams_with_pw_link(
+    dump: list[dict[str, Any]],
+    stream: dict[str, Any],
+    input_id: int,
+) -> None:
+    """Re-route one stream to AudioLab's sink by rewriting its PipeWire links."""
+    stream_id = int(stream["id"])
+    for obj in dump:
+        if obj.get("type") != "PipeWire:Interface:Link":
+            continue
+        info = obj.get("info") or {}
+        if info.get("output-node-id") != stream_id or info.get("input-node-id") == input_id:
+            continue
+        if obj.get("id") is not None:
+            _run_command(["pw-link", "-d", str(obj["id"])], timeout=5.0)
+    out_ports = [p for p in _node_ports(dump, stream_id) if p["direction"] == "out" and p["name"]]
+    in_ports = [p for p in _node_ports(dump, input_id) if p["direction"] == "in" and p["name"]]
+    if not out_ports or not in_ports:
+        raise PipeWireError("AudioLab's EQ sink has no input ports to link the stream to.")
+
+    def suffix(port_name: str) -> str:
+        return port_name.rsplit("_", 1)[-1]
+
+    by_suffix = {suffix(port["name"]): port["name"] for port in in_ports}
+    for position, port in enumerate(out_ports):
+        target_name = by_suffix.get(suffix(port["name"]))
+        if target_name is None and position < len(in_ports):
+            target_name = in_ports[position]["name"]
+        if target_name is None:
+            continue
+        _run_command(
+            ["pw-link", f"{stream['name']}:{port['name']}", f"{ENGINE_INPUT_NODE}:{target_name}"],
+            timeout=5.0,
+        )
+
+
+STREAM_MOVE_TIMEOUT = 1.5
+
+
+def _wait_for_stream_target(
+    stream_id: int,
+    target: str,
+    wait_seconds: float | None = None,
+) -> set[str]:
+    """Wait until a moved stream is linked only to ``target``; return its final targets.
+
+    WirePlumber re-routes a moved stream asynchronously (the old links are
+    dropped and new ones created shortly after ``pactl move-sink-input``
+    returns), so confirm the result instead of trusting the request.
+    """
+    if wait_seconds is None:
+        wait_seconds = STREAM_MOVE_TIMEOUT
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        try:
+            dump = _pw_dump()
+        except PipeWireError:
+            dump = []
+        targets = _stream_link_targets(dump, stream_id)
+        if targets == {target} or time.monotonic() >= deadline:
+            return targets
+        time.sleep(0.1)
+
+
+def move_streams_to_audiolab() -> dict[str, Any]:
+    """Route playback streams that sit on another sink through AudioLab's EQ.
+
+    Streams already linked to AudioLab's sink are left alone.  PulseAudio-
+    compatible streams (most desktop apps and games) are moved through
+    ``pactl move-sink-input`` so WirePlumber's own routing policy follows;
+    other PipeWire-native streams are re-linked with ``pw-link``.
+    """
+    _require_available()
+    if not pipewire_available():
+        return {"ok": True, "moved": [], "failed": [], "count": 0, "available": False}
+    status = get_pipewire_status()
+    if not status.get("running"):
+        raise PipeWireError("AudioLab's PipeWire engine is not running.")
+    dump = _pw_dump()
+    input_node = _find_node(dump, ENGINE_INPUT_NODE, "Audio/Sink")
+    if input_node is None or input_node.get("id") is None:
+        raise PipeWireError("AudioLab's EQ sink is not present in PipeWire.")
+    input_id = int(input_node["id"])
+    output_node = _find_node(dump, ENGINE_OUTPUT_NODE)
+    engine_output_id = int(output_node["id"]) if output_node and output_node.get("id") is not None else None
+
+    candidates: list[dict[str, Any]] = []
+    for obj in dump:
+        entry = _node_entry(obj)
+        if entry is None or entry["media_class"] != "Stream/Output/Audio":
+            continue
+        if entry.get("id") is None or int(entry["id"]) == engine_output_id:
+            continue
+        targets = _stream_link_targets(dump, int(entry["id"]))
+        if not targets or targets == {ENGINE_INPUT_NODE}:
+            continue
+        candidates.append(entry)
+    if not candidates:
+        return {"ok": True, "moved": [], "failed": [], "count": 0}
+
+    by_node: dict[int, dict[str, Any]] = {}
+    if shutil.which("pactl"):
+        try:
+            listing = _run_command(["pactl", "list", "sink-inputs"], timeout=10.0, check=False)
+        except PipeWireError:
+            listing = None
+        if listing is not None and listing.returncode == 0:
+            for record in _parse_pactl_sink_inputs(listing.stdout):
+                by_node[record["node_id"]] = record
+
+    moved: list[str] = []
+    failed: list[dict[str, str]] = []
+    for stream in candidates:
+        node_id = int(stream["id"])
+        label = str(stream.get("description") or stream["name"])
+        record = by_node.get(node_id)
+        try:
+            if record is not None:
+                _run_command(["pactl", "move-sink-input", record["index"], ENGINE_INPUT_NODE], timeout=10.0)
+            else:
+                _link_streams_with_pw_link(dump, stream, input_id)
+        except PipeWireError as error:
+            failed.append({"name": label, "error": str(error)})
+            continue
+        targets = _wait_for_stream_target(node_id, ENGINE_INPUT_NODE)
+        if targets == {ENGINE_INPUT_NODE}:
+            moved.append(label)
+        else:
+            where = ", ".join(sorted(targets)) or "nowhere"
+            failed.append({"name": label, "error": f"stream is still routed to {where}"})
+    return {"ok": True, "moved": moved, "failed": failed, "count": len(moved)}
 
 
 # ---------------------------------------------------------------------------
@@ -1455,6 +1837,8 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("bypass", help="stop the engine and restore the previous default sink")
     sub.add_parser("poststart", help="systemd hook: restore AudioLab's default sink after a service start")
+    sub.add_parser("devices", help="list output devices a profile can target")
+    sub.add_parser("move-streams", help="move playing apps that use another sink through AudioLab's EQ")
 
     verify_parser = sub.add_parser(
         "verify", help="play a 1 kHz tone and measure that the running engine changes it"
@@ -1490,6 +1874,10 @@ def main(argv: list[str] | None = None) -> int:
             _print_json(bypass_engine())
         elif args.command == "poststart":
             return poststart()
+        elif args.command == "devices":
+            _print_json(list_output_devices())
+        elif args.command == "move-streams":
+            _print_json(move_streams_to_audiolab())
         elif args.command == "verify":
             fallback = _load_profile_file(args.profile) if args.profile else EqualizerProfile("Default", "unknown")
             result = verify_pipewire_effect(

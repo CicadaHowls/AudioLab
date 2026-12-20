@@ -6,6 +6,7 @@ import time
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from PySide6.QtCore import QProcess, Qt, QThread, QUrl, Signal
 from PySide6.QtCore import QTimer
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -136,6 +137,11 @@ class AudioLabWindow(QMainWindow):
         # Persistent verdict shown in the Status pill after a check/measurement;
         # cleared as soon as the user performs another action.
         self._status_sticky: tuple[str, str] | None = None
+        # Linux output picker / replug recovery state.
+        self._pw_user_target: str | None = None
+        self._pw_device_signature = None
+        self._pw_target_missing = False
+        self._pw_recovering = False
         self._measure_worker = None
         self._measure_dialog = None
         self._measurement_history = load_history()
@@ -336,6 +342,10 @@ class AudioLabWindow(QMainWindow):
         self.status_timer.timeout.connect(self._refresh_apo_status)
         self.status_timer.start()
         self._refresh_apo_status()
+        if self._pipewire:
+            # AudioLab can be closed/restarted while the engine keeps running on a
+            # profile: show what the engine is actually running, not a flat default.
+            self._sync_editor_with_engine()
         QTimer.singleShot(1200, self._check_stale_measurement)
 
     def _current_profile(self):
@@ -517,11 +527,8 @@ class AudioLabWindow(QMainWindow):
             ("A/B test sound (obvious)", "Play a loud/quiet 1 kHz test tone through the EQ engine, then click again to restore.", self._toggle_ab_test),
             measure_item,
         ]
-        if not self._pipewire:
-            verify_items += [
-                ("Measurement history", "Show saved measurement results for this PC.", self._show_measurement_history),
-            ]
         verify_items += [
+            ("Measurement history", "Show saved measurement results for this PC.", self._show_measurement_history),
             ("Copy diagnostics", "Copy detailed diagnostics to the clipboard.", self._copy_diagnostics),
             ("Export diagnostics report...", "Save diagnostics + status + recent measurements as a JSON report.", self._export_diagnostics_report),
             ("Refresh status", f"Refresh {self._backend_name} status and device information.", lambda: self._refresh_apo_status()),
@@ -586,6 +593,21 @@ class AudioLabWindow(QMainWindow):
             "disables the service, and returns audio straight to your device.")
         info.setWordWrap(True)
         box_layout.addWidget(info)
+        device_row = QHBoxLayout()
+        device_row.addWidget(QLabel("Output device:"))
+        self.pw_output_combo = QComboBox()
+        self.pw_output_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.pw_output_combo.setMinimumContentsLength(24)
+        self.pw_output_combo.setToolTip(
+            "The device AudioLab's EQ plays to (normally your headset). Changing it while the engine is "
+            "running moves the EQ output to that device immediately.")
+        self.pw_output_combo.currentIndexChanged.connect(self._pw_output_selected)
+        self.pw_output_refresh = QPushButton("Refresh devices")
+        self.pw_output_refresh.setToolTip("Re-scan the output devices visible to PipeWire.")
+        self.pw_output_refresh.clicked.connect(self._refresh_pw_output_devices_now)
+        device_row.addWidget(self.pw_output_combo, 1)
+        device_row.addWidget(self.pw_output_refresh)
+        box_layout.addLayout(device_row)
         self.pw_paths_label = QLabel("")
         self.pw_paths_label.setWordWrap(True)
         self.pw_paths_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -596,8 +618,14 @@ class AudioLabWindow(QMainWindow):
         open_folder.clicked.connect(self._open_engine_folder)
         reapply = QPushButton("Re-apply current profile")
         reapply.clicked.connect(self.apply_to_apo)
+        move_apps = QPushButton("Move playing apps to AudioLab Equalizer")
+        move_apps.setToolTip(
+            "Re-route apps that are still playing to another output device (for example an old Easy Effects "
+            "sink or HDMI) so they go through AudioLab's Equalizer sink.")
+        move_apps.clicked.connect(self._move_streams_to_audiolab)
         row.addWidget(open_folder)
         row.addWidget(reapply)
+        row.addWidget(move_apps)
         row.addStretch(1)
         box_layout.addLayout(row)
         return box
@@ -607,6 +635,164 @@ class AudioLabWindow(QMainWindow):
         folder.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
         self._refresh_pipewire_status(f"Opened engine folder: {folder}")
+
+    def _pw_selected_output(self) -> str | None:
+        combo = getattr(self, "pw_output_combo", None)
+        if combo is None or combo.count() == 0:
+            return None
+        data = combo.currentData()
+        return str(data) if data else None
+
+    def _refresh_pw_output_devices_now(self):
+        try:
+            status = pipewire_backend.get_pipewire_status()
+        except Exception:
+            status = self._last_pipewire_status or {}
+        self._refresh_pipewire_devices(status)
+        self._refresh_pipewire_status()
+
+    def _refresh_pipewire_devices(self, status: dict | None = None):
+        """Keep the output-device picker in sync with PipeWire's sinks."""
+        combo = getattr(self, "pw_output_combo", None)
+        if combo is None:
+            return
+        status = status if status is not None else (self._last_pipewire_status or {})
+        try:
+            raw_devices = pipewire_backend.list_output_devices()
+        except Exception:
+            raw_devices = []
+        devices = [d for d in (raw_devices or []) if isinstance(d, dict) and d.get("name")]
+        names = [str(d["name"]) for d in devices]
+        running = bool(status.get("running"))
+        target = status.get("target_sink") if running else None
+        if not target and self._pw_user_target in names:
+            target = self._pw_user_target
+        if not target:
+            target = next((str(d["name"]) for d in devices if d.get("is_default")), None)
+        if not target and names:
+            target = names[0]
+        signature = (
+            tuple((str(d["name"]), str(d.get("description") or d["name"])) for d in devices),
+            target,
+        )
+        if signature != self._pw_device_signature:
+            self._pw_device_signature = signature
+            combo.blockSignals(True)
+            combo.clear()
+            for device in devices:
+                name = str(device["name"])
+                combo.addItem(str(device.get("description") or name), name)
+                combo.setItemData(combo.count() - 1, name, Qt.ToolTipRole)
+            if target and target not in names:
+                combo.addItem(f"(not connected) {target}", target)
+            index = combo.findData(target) if target else -1
+            combo.setCurrentIndex(index if index >= 0 else (0 if combo.count() else -1))
+            combo.blockSignals(False)
+        if target:
+            self._pw_user_target = target
+
+    def _pw_output_selected(self, index: int):
+        combo = getattr(self, "pw_output_combo", None)
+        if combo is None:
+            return
+        name = combo.itemData(index)
+        if not name:
+            return
+        name = str(name)
+        label = combo.itemText(index)
+        self._pw_user_target = name
+        self._pw_device_signature = None
+        status = self._last_pipewire_status or {}
+        if status.get("running"):
+            # Move the running engine's output to the chosen device right away.
+            self._cancel_ab_test_for_user_action()
+            self._apply_pipewire(announce=False, target_sink=name, message=f"Output device set to {label}")
+        else:
+            self._refresh_pipewire_status(f"Output device set to {label} - click Apply to use it")
+
+    def _move_streams_to_audiolab(self):
+        """Re-route apps that still play to another sink through AudioLab's EQ."""
+        try:
+            result = pipewire_backend.move_streams_to_audiolab()
+        except Exception as error:
+            self._refresh_pipewire_status()
+            self._set_persistent_status("error", f"Move apps failed: {error}")
+            return
+        moved = [str(name) for name in (result.get("moved") or [])]
+        failed = [item for item in (result.get("failed") or []) if isinstance(item, dict)]
+        problems = "; ".join(
+            f"{item.get('name', 'stream')} ({item.get('error', 'failed')})" for item in failed
+        )
+        self._refresh_pipewire_status()
+        if moved:
+            summary = "Moved through AudioLab Equalizer: " + ", ".join(moved)
+            if problems:
+                summary += f" | could not move: {problems}"
+            self._set_persistent_status("warn" if problems else "ready", summary)
+        elif problems:
+            self._set_persistent_status("error", f"Move apps failed: {problems}")
+        else:
+            self._set_persistent_status(
+                "ready", "No playing apps needed moving - playback is already going through AudioLab Equalizer.")
+
+    def _recover_pipewire_output(self):
+        """Re-apply the running profile after its output device (e.g. USB dongle) returned."""
+        if self._pw_recovering:
+            return
+        status = self._last_pipewire_status or {}
+        target = status.get("target_sink")
+        if not target:
+            return
+        profile = None
+        profile_dict = status.get("profile_dict")
+        if isinstance(profile_dict, dict):
+            try:
+                profile = EqualizerProfile.from_dict(profile_dict)
+            except (KeyError, TypeError, ValueError):
+                profile = None
+        profile = profile or self.profile
+        self._pw_recovering = True
+        ok = False
+        try:
+            ok = self._apply_pipewire(
+                announce=False, profile=profile, target_sink=str(target),
+                message=f"Output device reconnected - re-applied {profile.name}",
+            )
+        finally:
+            self._pw_recovering = False
+        if not ok:
+            # Try again on the next status check (the device may still be settling).
+            self._pw_target_missing = True
+
+    def _sync_editor_with_engine(self):
+        """Load the profile the engine is actually running into the editor (startup)."""
+        status = self._last_pipewire_status or {}
+        if not status.get("running"):
+            return
+        profile = None
+        profile_dict = status.get("profile_dict")
+        if isinstance(profile_dict, dict):
+            try:
+                profile = EqualizerProfile.from_dict(profile_dict)
+            except (KeyError, TypeError, ValueError):
+                profile = None
+        if profile is None and status.get("profile"):
+            profile = next((p for p in self.profiles if p.name == status["profile"]), None)
+        if profile is None:
+            return
+        device_index = self.device.findData(profile.device_id)
+        if device_index >= 0:
+            self.device.blockSignals(True)
+            self.device.setCurrentIndex(device_index)
+            self.device.blockSignals(False)
+        self._bypass_restore_profile = None
+        if hasattr(self, "bypass_btn"):
+            self.bypass_btn.setText("Bypass EQ")
+        self._return_profile = None
+        self._active_game_profile = None
+        if hasattr(self, "preset_pick"):
+            self._refresh_preset_choices()
+        self._load_profile_into_ui(profile)
 
     def _setup_tray(self):
         self.tray = None
@@ -1431,6 +1617,21 @@ class AudioLabWindow(QMainWindow):
 
     def _pipewire_measurement_finished(self, result):
         self._close_measure_dialog()
+        try:
+            record = SimpleNamespace(
+                profile_name=str(result.get("profile") or self.profile.name),
+                endpoint_id=str(result.get("target_sink") or ""),
+                endpoint_label=str(result.get("target_sink") or ""),
+                quiet_db=float(result.get("quiet_db", 0.0)),
+                loud_db=float(result.get("loud_db", 0.0)),
+                difference_db=float(result.get("difference_db", 0.0)),
+                threshold_db=float(result.get("threshold_db", pipewire_backend.MEASURE_PASS_DIFFERENCE_DB)),
+                passed=bool(result.get("passed")),
+            )
+            self._measurement_history = append_measurement(record)
+            history_note = "Saved to measurement history."
+        except OSError as error:
+            history_note = f"Result could not be saved to history: {error}"
         self._refresh_pipewire_status()
         passed = bool(result.get("passed"))
         difference = float(result.get("difference_db", 0.0))
@@ -1447,6 +1648,7 @@ class AudioLabWindow(QMainWindow):
              if passed else
              "The engine did not change the test tone as expected. Check that AudioLab Equalizer is the "
              "default output and that EasyEffects or another filter is not intercepting audio."),
+            history_note,
             "",
         ]
         text = "\n".join(lines)
@@ -1465,7 +1667,7 @@ class AudioLabWindow(QMainWindow):
             f"{'PASS' if passed else 'FAIL'}: a 1 kHz test tone changed by {difference:.1f} dB through "
             f"AudioLab's PipeWire engine (PASS needs {threshold} dB).\n\n"
             "The same result is shown in the Status box and under Troubleshooting > Status details. "
-            "Your profile was restored.")
+            f"Your profile was restored. {history_note}")
 
     def _pipewire_measurement_failed(self, message):
         self._close_measure_dialog()
@@ -1541,9 +1743,10 @@ class AudioLabWindow(QMainWindow):
 
     def _show_measurement_history(self):
         if not self._measurement_history:
+            measure_name = "Measure effect (tone)" if self._pipewire else "Measure APO effect"
             QMessageBox.information(
                 self, "Measurement history",
-                "No saved measurements yet. Click Measure APO effect to create one.")
+                f"No saved measurements yet. Click {measure_name} to create one.")
             return
         lines = [record.short_line() for record in self._measurement_history[:50]]
         msg = QMessageBox(self)
@@ -1840,6 +2043,14 @@ class AudioLabWindow(QMainWindow):
             else:
                 text += (f" | default output is '{status.get('default_sink') or 'unknown'}' - "
                          "select 'AudioLab Equalizer' as your output to hear the EQ")
+            if status.get("target_present") is False:
+                text += (" | output device is NOT connected - plug it back in; "
+                         "AudioLab will re-apply automatically")
+                level = "warn"
+            if status.get("target_sink"):
+                latest = latest_for_endpoint(self._measurement_history, str(status["target_sink"]))
+                if latest:
+                    text += f" | last measured: {latest.verdict()} {latest.difference_db:+.1f} dB"
             if status.get("mode") == "service" and not status.get("service_enabled"):
                 text += " | warning: service not enabled (won't start at login)"
                 if level == "ready":
@@ -1869,12 +2080,26 @@ class AudioLabWindow(QMainWindow):
             if status.get("pid"):
                 lines.append(f"Engine PID: {status.get('pid')}")
             self.pw_paths_label.setText("\n".join(lines))
+        self._refresh_pipewire_devices(status)
+        if status.get("running") and status.get("target_sink"):
+            if status.get("target_present") is False:
+                self._pw_target_missing = True
+            elif self._pw_target_missing and not self._pw_recovering:
+                self._pw_target_missing = False
+                if not self._ab_test_active:
+                    self._recover_pipewire_output()
+        else:
+            self._pw_target_missing = False
 
-    def _apply_pipewire(self, *, announce: bool = True, profile=None) -> bool:
+    def _apply_pipewire(self, *, announce: bool = True, profile=None, target_sink: str | None = None,
+                        message: str | None = None) -> bool:
         """Apply a profile through the native PipeWire engine; never raises."""
         target = profile or self.profile
+        if target_sink is None:
+            target_sink = self._pw_selected_output()
+        kwargs = {"target_sink": target_sink} if target_sink else {}
         try:
-            status = pipewire_backend.apply_profile(target)
+            status = pipewire_backend.apply_profile(target, **kwargs)
         except Exception as error:
             self._refresh_pipewire_status()
             self._set_status_indicator("error", f"PipeWire apply failed: {error}")
@@ -1884,16 +2109,28 @@ class AudioLabWindow(QMainWindow):
                     f"AudioLab could not start the PipeWire EQ engine:\n\n{error}\n\n"
                     "Audio stays on (or is returned to) your previous output device.")
             return False
-        self._refresh_pipewire_status(f"Applied {target.name}")
+        in_place = bool(status.get("in_place"))
+        if message:
+            applied_message = message
+        elif in_place:
+            applied_message = f"Applied {target.name} (no restart)"
+        else:
+            applied_message = f"Applied {target.name}"
+        self._refresh_pipewire_status(applied_message)
         if announce:
             mode = "systemd user service" if status.get("mode") == "service" else "child process"
+            if in_place:
+                heading = (f"'{target.name}' was applied to the running PipeWire engine in place - "
+                           "no restart, playback kept going.\n\n")
+            else:
+                heading = f"'{target.name}' is applied through the PipeWire engine ({mode}).\n\n"
             QMessageBox.information(
                 self, "Profile applied",
-                f"'{target.name}' is applied through the PipeWire engine ({mode}).\n\n"
+                heading +
                 f"Output device: {status.get('target_sink') or 'default device'}\n"
                 f"EQ sink: AudioLab Equalizer ({pipewire_backend.ENGINE_INPUT_NODE})\n\n"
-                "Apps that are pinned to another sink (for example an old Easy Effects sink) "
-                "will not go through the EQ until you move them to AudioLab Equalizer.")
+                "If an app is still playing to another device (for example an old Easy Effects sink), "
+                "use 'Move playing apps to AudioLab Equalizer' in Troubleshooting.")
         return True
 
     def _refresh_apo_status(self, message: str | None = None):

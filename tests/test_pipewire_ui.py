@@ -7,6 +7,7 @@ from audiolab.integrations import pipewire as pipewire_backend
 from audiolab.models.profile import EqualizerProfile
 
 HARDWARE_SINK = "alsa_output.usb-SteelSeries_Arctis_Nova_7-00.analog-stereo"
+HDMI_SINK = "alsa_output.pci-0000_01_00.1.hdmi-stereo"
 
 
 class FakeSignal:
@@ -59,11 +60,22 @@ class FakePipeWire:
         self.fail = None
         self.service_enabled = True
         self.previous_default = HARDWARE_SINK
+        self.target_sink = HARDWARE_SINK
+        self.target_present = True
+        self.devices = [
+            {"id": 47, "name": HARDWARE_SINK, "description": "Arctis Nova 7", "is_default": True},
+            {"id": 141, "name": HDMI_SINK, "description": "HDMI / DisplayPort", "is_default": False},
+        ]
         self.live_calls = []
         self.live_fail = None
+        self.apply_calls = []
+        self.move_result = {"ok": True, "moved": [], "failed": [], "count": 0}
+        self.move_calls = 0
+        self.live_apply = False
 
     def status(self):
         running = self.running
+        output_linked = running and self.target_present
         return {
             "available": True,
             "running": running,
@@ -82,29 +94,47 @@ class FakePipeWire:
             "preamp_db": self.profile.preamp_db if running and self.profile else None,
             "active_bands": 1 if running else None,
             "previous_default_sink": self.previous_default if running else None,
-            "target_sink": self.previous_default if running else None,
+            "target_sink": self.target_sink if running else None,
             "make_default": True if running else None,
             "applied_at": None,
             "default_sink": pipewire_backend.ENGINE_INPUT_NODE if running else self.previous_default,
             "is_default_sink": running,
             "input_node_present": running,
             "output_node_present": running,
+            "target_present": self.target_present if running else None,
+            "output_link_targets": [self.target_sink] if output_linked else [],
+            "output_linked": output_linked,
             "nodes": [],
         }
 
+    def list_devices(self):
+        return [dict(device) for device in self.devices]
+
     def apply(self, profile, **kwargs):
         self.applied.append(profile)
+        self.apply_calls.append(dict(kwargs))
         if self.fail:
             raise pipewire_backend.PipeWireError(self.fail)
         self.running = True
         self.profile = profile
-        return {"ok": True, **self.status()}
+        if kwargs.get("target_sink"):
+            self.target_sink = kwargs["target_sink"]
+        result = {"ok": True, **self.status()}
+        if self.live_apply:
+            result["in_place"] = True
+        return result
 
     def bypass(self):
         self.bypassed += 1
         self.running = False
         return {"ok": True, "stopped": True, "restored_default_sink": self.previous_default,
                 "available": True}
+
+    def move_streams(self):
+        self.move_calls += 1
+        if isinstance(self.move_result, Exception):
+            raise self.move_result
+        return dict(self.move_result)
 
     def set_running_eq(self, profile, *, flat=False):
         """In-place engine update (no restart, no stream interruption)."""
@@ -122,6 +152,8 @@ def _install_backend(monkeypatch, backend):
     monkeypatch.setattr(pipewire_backend, "apply_profile", backend.apply)
     monkeypatch.setattr(pipewire_backend, "bypass_engine", backend.bypass)
     monkeypatch.setattr(pipewire_backend, "set_running_eq", backend.set_running_eq)
+    monkeypatch.setattr(pipewire_backend, "list_output_devices", backend.list_devices)
+    monkeypatch.setattr(pipewire_backend, "move_streams_to_audiolab", backend.move_streams)
     monkeypatch.setattr(
         pipewire_backend,
         "diagnose_pipewire",
@@ -131,11 +163,14 @@ def _install_backend(monkeypatch, backend):
     )
 
 
-def _window(qtbot, monkeypatch):
+def _window(qtbot, monkeypatch, running_profile=None):
     monkeypatch.setenv("AUDIOLAB_BACKEND", "pipewire")
     FakeQProcess.instances = []
     monkeypatch.setattr(main_window, "QProcess", FakeQProcess)
     backend = FakePipeWire()
+    if running_profile is not None:
+        backend.running = True
+        backend.profile = running_profile
     _install_backend(monkeypatch, backend)
     window = main_window.AudioLabWindow()
     qtbot.addWidget(window)
@@ -580,3 +615,163 @@ def test_game_auto_switch_uses_pipewire_backend(qtbot, monkeypatch):
     assert backend.applied[-1].name == "Listening"
     assert "Game closed" in window.game_status.text()
     window.game_timer.stop()
+
+
+def test_output_device_picker_selects_target_for_apply(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+    combo = window.pw_output_combo
+
+    assert [combo.itemText(i) for i in range(combo.count())] == ["Arctis Nova 7", "HDMI / DisplayPort"]
+    assert combo.currentData() == HARDWARE_SINK
+
+    combo.setCurrentIndex(combo.findData(HDMI_SINK))
+
+    assert backend.applied == []  # engine is stopped: nothing to apply yet
+    assert "Output device set to HDMI / DisplayPort" in window.apo_status.text()
+
+    window.apply_btn.click()
+
+    assert backend.apply_calls[-1]["target_sink"] == HDMI_SINK
+    assert backend.target_sink == HDMI_SINK
+    assert window.pw_output_combo.currentData() == HDMI_SINK
+    assert "hdmi-stereo" in window.apo_status.text()
+
+
+def test_output_device_picker_moves_running_engine(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+    window.apply_btn.click()
+    applied_before = len(backend.applied)
+
+    window.pw_output_combo.setCurrentIndex(window.pw_output_combo.findData(HDMI_SINK))
+
+    assert len(backend.applied) == applied_before + 1
+    assert backend.applied[-1].name == window.profile.name
+    assert backend.apply_calls[-1]["target_sink"] == HDMI_SINK
+    assert backend.running is True and backend.target_sink == HDMI_SINK
+    assert window.pw_output_combo.currentData() == HDMI_SINK
+    assert "Output device set to HDMI / DisplayPort" in window.apo_status.text()
+    assert "hdmi-stereo" in window.apo_status.text()
+
+
+def test_dongle_replug_reapplies_engine_automatically(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+    profile = EqualizerProfile(
+        "Personal listening", main_window.HEADPHONES[0].id,
+        [2.0, 2.0, 1.0, 0.0, -0.2, -0.5, -1.0, -1.0, -2.0, -2.0], preamp_db=-2.0)
+    backend.running = True
+    backend.profile = profile
+    window._refresh_pipewire_status()
+    applied_before = len(backend.applied)
+    assert window.pw_output_combo.currentText() == "Arctis Nova 7"
+
+    # Unplug the USB dongle: the target sink vanishes from PipeWire.
+    backend.target_present = False
+    backend.devices = [d for d in backend.devices if d["name"] != HARDWARE_SINK]
+    window._refresh_pipewire_status()
+
+    assert "NOT connected" in window.apo_status.text()
+    assert "plug it back in" in window.apo_status.text()
+    assert len(backend.applied) == applied_before  # no pointless apply while unplugged
+    assert window._pw_target_missing is True
+    assert window.pw_output_combo.currentText() == f"(not connected) {HARDWARE_SINK}"
+
+    # Plug it back in: AudioLab re-applies the running profile to the device.
+    backend.target_present = True
+    backend.devices = [
+        {"id": 47, "name": HARDWARE_SINK, "description": "Arctis Nova 7", "is_default": True},
+        {"id": 141, "name": HDMI_SINK, "description": "HDMI / DisplayPort", "is_default": False},
+    ]
+    window._refresh_pipewire_status()
+
+    assert len(backend.applied) == applied_before + 1
+    assert backend.applied[-1].name == "Personal listening"
+    assert backend.applied[-1].graphic_gains == profile.graphic_gains
+    assert backend.apply_calls[-1]["target_sink"] == HARDWARE_SINK
+    assert backend.running is True and backend.target_sink == HARDWARE_SINK
+    assert "Output device reconnected" in window.apo_status.text()
+    assert "not connected" not in window.apo_status.text().lower()
+    assert window._pw_target_missing is False
+    assert window.pw_output_combo.currentText() == "Arctis Nova 7"
+
+
+def test_dongle_replug_retries_if_reapply_fails(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+    backend.running = True
+    backend.profile = EqualizerProfile("Music", main_window.HEADPHONES[0].id, [1.0] + [0.0] * 9)
+    window._refresh_pipewire_status()
+    backend.target_present = False
+    window._refresh_pipewire_status()
+
+    backend.target_present = True
+    backend.fail = "engine busy"
+    window._refresh_pipewire_status()
+
+    assert window._pw_target_missing is True  # retry on the next status check
+    assert "PipeWire apply failed: engine busy" in window.apo_status.text()
+
+    backend.fail = None
+    window._refresh_pipewire_status()
+
+    assert window._pw_target_missing is False
+    assert backend.running is True
+    assert backend.applied[-1].name == "Music"
+    assert "Output device reconnected" in window.apo_status.text()
+
+
+def test_move_streams_button_reports_result_and_keeps_verdict_visible(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+    window.apply_btn.click()
+
+    backend.move_result = {"ok": True, "moved": ["Spotify", "Firefox"], "failed": [], "count": 2}
+    window._move_streams_to_audiolab()
+
+    assert backend.move_calls == 1
+    assert "Moved through AudioLab Equalizer: Spotify, Firefox" in window.apo_status.text()
+    window._refresh_pipewire_status()  # survives the periodic status refresh
+    assert "Moved through AudioLab Equalizer: Spotify, Firefox" in window.apo_status.text()
+
+    backend.move_result = {"ok": True, "moved": [], "failed": [], "count": 0}
+    window._move_streams_to_audiolab()
+    assert "No playing apps needed moving" in window.apo_status.text()
+
+    backend.move_result = {
+        "ok": True, "moved": ["Spotify"], "failed": [{"name": "mpv", "error": "move failed"}], "count": 1,
+    }
+    window._move_streams_to_audiolab()
+    assert "Moved through AudioLab Equalizer: Spotify" in window.apo_status.text()
+    assert "could not move: mpv (move failed)" in window.apo_status.text()
+
+    backend.move_result = pipewire_backend.PipeWireError("AudioLab's PipeWire engine is not running.")
+    window._move_streams_to_audiolab()
+    assert "Move apps failed: AudioLab's PipeWire engine is not running." in window.apo_status.text()
+    assert "#fdecea" in window.apo_status.styleSheet()
+
+
+def test_in_place_apply_is_reported_without_restart(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+    window.apply_btn.click()
+    backend.live_apply = True
+
+    window.sliders[1].setValue(3)
+    window.apply_btn.click()
+
+    assert "Applied" in window.apo_status.text()
+    assert "(no restart)" in window.apo_status.text()
+    assert backend.running is True
+
+
+def test_window_loads_running_engine_profile_on_startup(qtbot, monkeypatch):
+    profile = EqualizerProfile(
+        "Personal listening", main_window.HEADPHONES[0].id,
+        [2.0, 2.0, 1.0, 0.0, -0.2, -0.5, -1.0, -1.0, -2.0, -2.0], preamp_db=-2.0)
+    main_window.ProfileStore().save([profile])
+
+    window, backend = _window(qtbot, monkeypatch, running_profile=profile)
+
+    assert window.profile.name == "Personal listening"
+    assert window.profile.graphic_gains == profile.graphic_gains
+    assert window.preamp_spin.value() == -2.0
+    assert window.sliders[0].value() == 2 and window.sliders[8].value() == -2
+    assert window.profile_choice.currentText() == "Personal listening"
+    assert window.device.currentData() == profile.device_id
+    assert backend.applied == []  # opening the window does not re-apply the profile

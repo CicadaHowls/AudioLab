@@ -159,5 +159,21 @@ class NativeEngineConfig:
     def active_bands(self) -> tuple[NativeFilterBand, ...]:
         return tuple(band for band in self.bands if band.enabled and band.gain_db != 0.0)
 
+    def rendered_bands(self) -> tuple[NativeFilterBand, ...]:
+        """Bands that become filter nodes in the rendered engine graph.
+
+        All graphic bands are always rendered (even at 0 dB gain) so the
+        engine's filter layout is stable and band gains can be updated in
+        place at runtime; parametric bands are rendered when enabled.
+        """
+        graphic_count = len(GRAPHIC_FREQUENCIES)
+        graphic = self.bands[:graphic_count]
+        parametric = self.bands[graphic_count:]
+        return tuple(graphic) + tuple(band for band in parametric if band.enabled)
+
+    def band_layout(self) -> tuple[tuple[float, float], ...]:
+        """Frequency/Q signature of the rendered filter nodes (for in-place updates)."""
+        return tuple((float(band.frequency_hz), float(band.q)) for band in self.rendered_bands())
+
     def clone(self) -> "NativeEngineConfig":
         return NativeEngineConfig.from_dict(deepcopy(self.to_dict()))

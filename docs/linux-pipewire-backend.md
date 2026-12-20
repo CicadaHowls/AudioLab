@@ -12,8 +12,10 @@ covered by tests; waiting for real-headset validation before EasyEffects is reti
 - Converts an existing `EqualizerProfile` (10 graphic bands, enabled parametric
   peaking bands, preamp) into a validated `NativeEngineConfig`.
 - Renders that config as a standalone PipeWire filter-chain configuration:
-  - one `bq_peaking` built-in node per active band (graphic bands use Q 1.4,
-    parametric bands use their own Q);
+  - one `bq_peaking` built-in node per rendered band (graphic bands use Q 1.4,
+    parametric bands use their own Q). All 10 graphic bands are always rendered,
+    even at 0 dB, so the graph layout is stable: enabled parametric bands follow
+    them and disabled ones are omitted;
   - a `bq_raw` gain node for preamp (`b0 = 10^(preamp_db/20)`), so the graph
     stays one-input/one-output per channel and PipeWire duplicates it for stereo;
   - an `Audio/Sink` input named `audiolab.eq_input` ("AudioLab Equalizer"), which
@@ -23,6 +25,24 @@ covered by tests; waiting for real-headset validation before EasyEffects is reti
     becomes default).
 - `apply_profile()` starts/replaces the engine, waits for both nodes, and (by
   default) makes `audiolab.eq_input` the default sink so new audio goes through it.
+- **In-place apply:** when the engine is already running with the same output
+  target and band layout, `apply_profile()` does not restart it. It writes the
+  new band gains to the live sink node with `pw-cli` (`band_N:Gain`), compensates
+  any preamp difference with `audiolab.eq_output` volume (`10^(delta/20)`, max
+  +20 dB), rewrites the config/unit/log header and state, and returns status with
+  `in_place: True`. A different target, a different band layout (for example
+  enabling a parametric band), a preamp change beyond the volume range, a state
+  written by an older version, a broken/missing output link or failing `pw-cli`
+  falls back to the full restarting apply.
+- `list_output_devices()` returns the PipeWire `Audio/Sink` devices a profile
+  can target (AudioLab's own sink excluded, hardware default first).
+- `move_streams_to_audiolab()` moves playback streams that are still linked to
+  another sink (for example an old Easy Effects sink or HDMI) onto
+  `audiolab.eq_input`: pulse-compatible streams via `pactl move-sink-input`
+  (matching `object.id` from `pactl list sink-inputs` to the PipeWire node),
+  PipeWire-native streams by re-writing links with `pw-link`. It waits briefly
+  and confirms each stream actually ended up linked only to AudioLab's sink, so
+  an incomplete move is reported as a failure instead of a success.
 - `bypass_engine()` stops the engine, disables the service, and restores the
   previous default sink, but only if AudioLab's sink is still the active default.
 - On any apply failure (early process exit, node timeout, default switch
@@ -112,6 +132,10 @@ PYTHONPATH=src .venv/bin/python -m audiolab.integrations.pipewire bypass
 
 # systemd hook (run by the unit itself):
 PYTHONPATH=src .venv/bin/python -m audiolab.integrations.pipewire poststart
+
+# List output devices a profile can target, and move playing apps onto the EQ sink:
+PYTHONPATH=src .venv/bin/python -m audiolab.integrations.pipewire devices
+PYTHONPATH=src .venv/bin/python -m audiolab.integrations.pipewire move-streams
 ```
 
 An exported AudioLab profile JSON looks like:
@@ -159,7 +183,31 @@ Apply notes:
 `AudioLabWindow` uses the PipeWire backend when `uses_pipewire()` is true:
 
 - **Apply to PipeWire** applies the current profile through the engine (service
-  mode when available) and reports the target device and EQ sink.
+  mode when available) and reports the target device and EQ sink. When the
+  engine was updated in place the Status box says "Applied <profile> (no
+  restart)" and the dialog explains that playback kept going.
+- **Output device picker** (Troubleshooting > AudioLab PipeWire engine) lists
+  the output devices PipeWire reports (description shown, sink name in the
+  tooltip) plus a "Refresh devices" button. Choosing a device while the engine is
+  running re-applies the current profile to that device immediately; while it is
+  stopped the choice is used by the next Apply. While a running engine's target
+  device is missing, the picker shows "(not connected) <sink>".
+- **USB replug / device auto-recovery:** when the running engine's output device
+  disappears (for example the Arctis dongle is unplugged), Status shows
+  "output device is NOT connected - plug it back in; AudioLab will re-apply
+  automatically" and nothing is re-applied while it is gone. When the device
+  reappears on a later 5 s status check, AudioLab automatically re-applies the
+  engine's running profile to that same device (in place when possible,
+  otherwise a full apply) and reports "Output device reconnected - re-applied
+  <profile>". If that attempt fails it retries on the next status check.
+- **Move playing apps to AudioLab Equalizer** (engine box) calls
+  `move_streams_to_audiolab()` and shows the result in the Status pill ("Moved
+  through AudioLab Equalizer: Spotify, Firefox", partial failures, errors or
+  "No playing apps needed moving"); the verdict stays until the next action.
+- **Startup sync:** when AudioLab opens while the engine is running, the editor
+  loads the profile the engine is actually running (from the engine state's
+  `profile_dict`, or a saved profile with the same name) instead of showing a
+  flat default. Opening the window never re-applies anything.
 - **Bypass EQ / Restore EQ** stops the engine and returns audio to the real
   device; Restore re-applies the saved profile. A failed restore keeps the
   Restore button and the saved profile so it can be retried.
@@ -187,7 +235,11 @@ Apply notes:
   restored afterwards. The PASS/FAIL result appears in the Status pill, under
   Status details (scrolled into view) and in a result dialog; failures (engine
   stopped, EasyEffects conflict, missing device/tools, capture or restore
-  error) are reported the same way. CLI: `pipewire verify [fallback-profile.json]`.
+  error) are reported the same way. Each result is appended to the measurement
+  history (`measurements.json`, shared with the Windows history UI: the
+  "Measurement history" button is available on Linux too, and the Status line
+  shows the last result for the current output device). CLI: `pipewire verify
+  [fallback-profile.json]`.
 - **A/B test sound (obvious)** plays four 3 s 1 kHz tones through the engine,
   alternating LOUD (+12 dB @ 1 kHz, preamp -3 dB) and QUIET (-12 dB @ 1 kHz)
   test profiles; the tone is played with `pw-play --target audiolab.eq_input`
@@ -221,8 +273,7 @@ Apply notes:
   `game.exe` and extensionless names both work) and applies/restores them
   through the engine.
 - Windows-only controls are hidden on Linux: APO target pattern and files
-  boxes, Start with Windows, native engine export, Export APO config,
-  measurement history.
+  boxes, Start with Windows, native engine export, Export APO config.
 
 ## Python API
 
@@ -233,7 +284,9 @@ from audiolab.integrations.pipewire import (
     bypass_engine,
     diagnose_pipewire,
     get_pipewire_status,
+    list_output_devices,
     make_flat_profile,
+    move_streams_to_audiolab,
     render_filter_chain,
     set_running_eq,
     verify_pipewire_effect,
@@ -246,6 +299,9 @@ status = get_pipewire_status()             # includes mode/service_active/servic
 bypass_engine()                            # disable service + stop + restore previous default
 result = verify_pipewire_effect(profile)   # measured PASS/FAIL (plays quiet/loud 1 kHz tones; restores running profile)
 set_running_eq(profile, flat=True)         # in-place flat (no restart); flat=False restores the profile's EQ
+devices = list_output_devices()            # [{"id", "name", "description", "is_default"}, ...]
+apply_profile(profile, target_sink=devices[0]["name"])  # explicit output device (in place if layout matches)
+moved = move_streams_to_audiolab()         # {"ok", "moved": [...], "failed": [...], "count"}
 ```
 
 For a flat profile while keeping the sink alive, pass
@@ -253,18 +309,25 @@ For a flat profile while keeping the sink alive, pass
 
 ## Verification performed
 
-- Unit tests: `tests/test_pipewire.py` (31 tests) covers rendering, validation,
-  preamp math, target pinning, default-sink parsing, apply/reapply/bypass
-  lifecycle, failure rollback, output-link verification (smart-filter
-  interception and missing link), conflicting-filter diagnostics (EasyEffects),
-  missing-tool behavior, the fake systemd service lifecycle
-  (enable/restart/disable, MainPID tracking, poststart rules), persisting the
-  applied `profile_dict` in engine state, Goertzel level measurement,
-  measurement-profile construction, `verify_pipewire_effect` (PASS result,
-  quiet/loud/restore order, restore after capture failure, engine-stopped error),
-  and `set_running_eq` (pw-cli band-gain and stream-volume commands in place,
-  flat vs EQ values, engine-stopped and missing-pw-cli errors).
-- UI tests: `tests/test_pipewire_ui.py` (22 tests) drives `AudioLabWindow` on
+- Unit tests: `tests/test_pipewire.py` (48 tests) covers rendering (all 10
+  graphic bands always rendered, stable layout, enabled/disabled parametric
+  bands), validation, preamp math, target pinning, default-sink parsing, output
+  device listing, apply/reapply/bypass lifecycle, failure rollback, output-link
+  verification (smart-filter interception and missing link), conflicting-filter
+  diagnostics (EasyEffects), missing-tool behavior, the fake systemd service
+  lifecycle (enable/restart/disable, MainPID tracking, poststart rules),
+  persisting the applied `profile_dict` in engine state, in-place apply (same
+  PID/no restart, `pw-cli` gains, preamp raised or lowered via stream volume,
+  restoring AudioLab as default, fallback on layout change / too-large preamp
+  delta / old state without layout / failing `pw-cli`), status target
+  presence/link reporting, Goertzel level measurement, measurement-profile
+  construction, `verify_pipewire_effect` (PASS result, quiet/loud/restore order,
+  restore after capture failure, engine-stopped error), `set_running_eq`
+  (pw-cli band-gain and stream-volume commands in place, flat vs EQ values,
+  engine-stopped and missing-pw-cli errors), `move_streams_to_audiolab` (pactl
+  moves, pw-link fallback, nothing to move, streams that refuse to move,
+  engine-stopped error, pactl parsing) and the `devices` CLI command.
+- UI tests: `tests/test_pipewire_ui.py` (29 tests) drives `AudioLabWindow` on
   the PipeWire backend with an in-memory engine: apply, apply failure, bypass +
   restore, restore failure, diagnostics (including the conflicting-filter
   warning), tone A/B alternation and auto-finish, live A/B in-place EQ/flat
@@ -272,9 +335,12 @@ For a flat profile while keeping the sink alive, pass
   apply, engine-profile restore, A/B requiring a running engine, Apply
   replacing a test, auto-apply paused during A/B, diagnostics verdict in the
   Status box, measured-check PASS/failure/engine-stopped flows, auto-apply,
-  game auto-switch.
+  game auto-switch, output picker (selection used at next Apply, moving the
+  running engine immediately), dongle unplug/replug auto-recovery (including
+  retry after a failed re-apply), Move-streams result reporting, in-place apply
+  message, startup sync with the running engine profile.
 - Full suite on Linux (offscreen Qt, `AUDIOLAB_BACKEND=apo` for the Windows
-  tests): 138 passed. `tests/conftest.py` isolates `APPDATA`/`XDG_CONFIG_HOME`
+  tests): 162 passed. `tests/conftest.py` isolates `APPDATA`/`XDG_CONFIG_HOME`
   and stubs informational message boxes so headless runs never block.
 - Live smoke test on PipeWire 1.6.12 with a temporary null sink (default sink
   left untouched): profile preamp -6 dB + +6 dB peaking at 1 kHz, Q 1.
@@ -316,18 +382,34 @@ For a flat profile while keeping the sink alive, pass
   default sink were unchanged throughout — the engine was never restarted.
   Live A/B driven through the real UI path stayed in place for every switch
   (YOUR EQ ↔ FLAT) and on Stop, with no engine apply/restart.
+- In-place profile Apply on the live service: the first apply after the stable
+  10-band rendering change restarted the engine once (PID 122484, 10 band nodes
+  in the config, state `bands_layout` length 10, `engine_preamp_db` -2.0). A
+  tweaked copy of "Personal listening profile" then applied in place (`in_place:
+  True`, same MainPID, `NRestarts=0`, service untouched, config rewritten), and
+  applying the original profile back also stayed in place. Live controls after:
+  `band_1..10` gains 2/2/1/0/-0.2/-0.5/-1/-1/-2/-2 and `audiolab.eq_output`
+  volume 1.0 (preamp unchanged at -2 dB); the saved `profiles.json` was untouched.
+- Move-streams on the live session: a test `paplay` stream pinned to the HDMI
+  sink was moved by `pipewire move-streams` (`count: 1`, `moved:
+  ["/tmp/opencode/quiet-tone.wav"]`) and was immediately linked to
+  `audiolab.eq_input`; the running engine's own streams were left alone. With
+  everything already on AudioLab's sink, `move-streams` reports `count: 0`.
+- Live UI read-only check after restarting AudioLab: the picker lists the HDMI
+  and Arctis Nova 7 devices with the Arctis selected, the editor opens on
+  "Personal listening profile" with its slider values and -2.0 dB preamp, the
+  Status line reports the engine running on the Arctis with AudioLab as default,
+  and the "Move playing apps..." and "Measurement history" buttons are present.
 
 ## Not in this milestone / next steps
 
 - **Real-headset validation** on the Arctis Nova 7 (game/Discord/Spotify/browser,
   bypass, USB hotplug, profile change while playing, logout/login restart),
   then retiring EasyEffects.
-- **Live profile updates** for normal Apply/profile changes without restarting
-  the filter-chain process (`set_running_eq` can do gain-only changes in place
-  when the band layout is identical; Apply, tone A/B and the measured check
-  still restart the engine).
-- **Device picker** for output targets in the UI (CLI `--target-sink` exists).
-- **Per-app routing / moving existing streams** to the AudioLab sink.
-- **Measurement history** for the Linux measured check (Windows only today;
-  `verify` also throws the tone once per quiet/loud phase with no crossfade).
+- **Tone A/B and the measured check** still restart the engine between quiet
+  and loud phases (`verify` also plays the tone once per phase with no
+  crossfade); normal Apply/profile changes update in place when the band layout
+  is unchanged.
+- **Spotify integration** (MPRIS profile switching, optional genre lookup) is
+  planned next and is not part of this batch.
 - **Formats other than stereo** (currently fixed 2-channel `FL FR`).

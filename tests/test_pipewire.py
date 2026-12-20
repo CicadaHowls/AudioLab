@@ -70,23 +70,32 @@ def test_render_builds_preamp_active_bands_and_links():
     assert match is not None
     assert float(match.group(1)) == pytest.approx(10.0 ** (-6.0 / 20.0), rel=1e-6)
 
-    # 31 Hz graphic band, 250 Hz parametric band; zero-gain and disabled bands omitted.
+    # All 10 graphic bands are always rendered (zero-gain included) so the
+    # filter layout is stable for in-place updates; enabled parametric bands
+    # follow, disabled parametric bands are omitted.
     assert '"Freq" = 31 "Q" = 1.4 "Gain" = 3' in text
+    assert '"Freq" = 1000 "Q" = 1.4 "Gain" = 0' in text  # zero-gain graphic band still rendered
     assert '"Freq" = 250 "Q" = 2 "Gain" = -2.5' in text
-    assert '"Freq" = 500' not in text
-    assert '"Freq" = 2000' not in text
-    assert "name = band_2" in text
-    assert "name = band_3" not in text
+    assert '"Freq" = 2000 "Q" = 1 "Gain" = 0' in text  # enabled zero-gain parametric band
+    assert '"Freq" = 500 "Q" = 1.4 "Gain" = 0' in text  # 500 Hz graphic band (Q 1.4)
+    assert '"Freq" = 500 "Q" = 1 ' not in text  # disabled parametric band (Q 1.0) omitted
+    assert "name = band_10" in text
+    assert "name = band_11" in text and "name = band_12" in text
+    assert "name = band_13" not in text
+    assert text.count("label = bq_peaking") == 12
     assert '{ output = "preamp:Out" input = "band_1:In" }' in text
     assert '{ output = "band_1:Out" input = "band_2:In" }' in text
     assert "Active peaking bands: 2" in text
 
 
-def test_flat_profile_is_unity_gain_without_peaking_nodes():
+def test_flat_profile_renders_unity_gain_bands_for_stable_layout():
     text = pipewire.render_filter_chain(EqualizerProfile("Flat", "device"))
-    assert "label = bq_peaking" not in text
-    assert "name = band_" not in text
-    assert "links = [" not in text
+    # Unity-gain placeholder bands keep the chain layout identical to any
+    # other 10-band profile (needed for in-place gain updates).
+    assert text.count("label = bq_peaking") == 10
+    assert "name = band_1" in text and "name = band_10" in text and "name = band_11" not in text
+    assert text.count('"Gain" = 0') == 10
+    assert '{ output = "preamp:Out" input = "band_1:In" }' in text
     match = re.search(r"b0 = ([0-9.eE+-]+)", text)
     assert match is not None
     assert float(match.group(1)) == pytest.approx(1.0)
@@ -744,8 +753,9 @@ def test_set_running_eq_updates_band_gains_and_volume_in_place(monkeypatch):
     assert '"band_1:Gain" 0.0' in band_command[4] and '"band_2:Gain" 0.0' in band_command[4]
     assert volume_command[:3] == ("pw-cli", "set-param", "108")  # audiolab.eq_output (volume)
     assert volume_command[4] == "{ volume = 1.258925 }"  # cancels the -2 dB engine preamp
+    assert '"band_6:Gain" 0.0' in band_command[4] and '"band_10:Gain" 0.0' in band_command[4]
     assert flat["ok"] is True and flat["flat"] is True
-    assert flat["bands"] == 2
+    assert flat["bands"] == 10
     assert flat["preamp_db"] == -2.0
     assert flat["target_preamp_db"] == 0.0
     assert flat["output_volume"] == 1.258925
@@ -755,7 +765,9 @@ def test_set_running_eq_updates_band_gains_and_volume_in_place(monkeypatch):
     eq = pipewire.set_running_eq(profile, flat=False)
 
     band_command, volume_command = state["commands"]
-    assert '"band_1:Gain" 2.0' in band_command[4] and '"band_2:Gain" -12.0' in band_command[4]
+    # All 10 graphic bands are addressed at their fixed positions (band_6 = 1 kHz).
+    assert '"band_1:Gain" 2.0' in band_command[4] and '"band_6:Gain" -12.0' in band_command[4]
+    assert '"band_2:Gain" 0.0' in band_command[4] and '"band_10:Gain" 0.0' in band_command[4]
     assert volume_command[4] == "{ volume = 1.0 }"
     assert eq["output_volume"] == 1.0
     assert eq["flat"] is False
@@ -782,3 +794,381 @@ def test_set_running_eq_requires_pw_cli(monkeypatch):
 
     with pytest.raises(pipewire.PipeWireError, match="pw-cli is not installed"):
         pipewire.set_running_eq(profile, flat=True)
+
+
+# ---------------------------------------------------------------------------
+# In-place apply, output devices and moving streams
+# ---------------------------------------------------------------------------
+
+
+def _ten_band(name, first=0.0, last=0.0, preamp_db=0.0):
+    return EqualizerProfile(name, "arctis_nova_7", [first] + [0.0] * 8 + [last], preamp_db=preamp_db)
+
+
+def test_apply_profile_updates_running_engine_in_place(monkeypatch):
+    state, _ = _install_fake_service(monkeypatch)
+    monkeypatch.setattr(pipewire.shutil, "which", lambda tool: f"/usr/bin/{tool}")
+    first = _ten_band("First", first=2.0, last=-2.0, preamp_db=-2.0)
+    initial = pipewire.apply_profile(first, wait_seconds=0.5)
+    assert initial["ok"] is True and "in_place" not in initial
+    saved = json.loads(pipewire.engine_state_path().read_text())
+    assert saved["engine_preamp_db"] == -2.0
+    assert len(saved["bands_layout"]) == 10
+    state["commands"].clear()
+
+    second = _ten_band("Second", first=-3.0, last=1.0, preamp_db=-3.0)
+    second.graphic_gains[5] = 4.0
+    updated = pipewire.apply_profile(second, wait_seconds=0.5)
+
+    assert updated["ok"] is True and updated["in_place"] is True
+    assert updated["pid"] == 5150 == initial["pid"]
+    assert updated["profile"] == "Second"
+    commands = state["commands"]
+    assert len(commands) == 2
+    assert all(command[0] == "pw-cli" for command in commands)
+    band_command, volume_command = commands
+    assert band_command[:3] == ("pw-cli", "set-param", "107")
+    assert '"band_1:Gain" -3.0' in band_command[4]
+    assert '"band_6:Gain" 4.0' in band_command[4]
+    assert '"band_10:Gain" 1.0' in band_command[4]
+    assert volume_command[:3] == ("pw-cli", "set-param", "108")
+    assert volume_command[4] == "{ volume = 0.891251 }"  # 10^(-1/20): -3 dB vs -2 dB engine preamp
+
+    text = pipewire.engine_config_path().read_text()
+    assert "# Profile: Second" in text
+    assert text.count("label = bq_peaking") == 10
+    assert "Second" in pipewire.engine_unit_path().read_text()
+    saved = json.loads(pipewire.engine_state_path().read_text())
+    assert saved["in_place"] is True and saved["pid"] == 5150
+    assert saved["engine_preamp_db"] == -2.0  # the engine's built-in preamp never changed
+    assert saved["preamp_db"] == -3.0
+    assert saved["profile_dict"]["name"] == "Second"
+    assert pipewire.get_pipewire_status()["profile"] == "Second"
+
+
+def test_in_place_apply_raises_preamp_via_stream_volume(monkeypatch):
+    state, _ = _install_fake_service(monkeypatch)
+    monkeypatch.setattr(pipewire.shutil, "which", lambda tool: f"/usr/bin/{tool}")
+    pipewire.apply_profile(_ten_band("Quiet", first=1.0, preamp_db=-2.0), wait_seconds=0.5)
+    state["commands"].clear()
+
+    updated = pipewire.apply_profile(_ten_band("Loud", first=1.0, preamp_db=0.0), wait_seconds=0.5)
+
+    assert updated["in_place"] is True
+    _, volume_command = state["commands"]
+    assert volume_command[4] == "{ volume = 1.258925 }"  # +2 dB compensates the -2 dB engine preamp
+    saved = json.loads(pipewire.engine_state_path().read_text())
+    assert saved["engine_preamp_db"] == -2.0 and saved["preamp_db"] == 0.0
+
+
+def test_in_place_apply_restores_audiolab_default_when_user_switched(monkeypatch):
+    state, _ = _install_fake_service(monkeypatch)
+    monkeypatch.setattr(pipewire.shutil, "which", lambda tool: f"/usr/bin/{tool}")
+    pipewire.apply_profile(_ten_band("First", first=1.0), wait_seconds=0.5)
+    state["default_id"] = 47
+    state["commands"].clear()
+
+    updated = pipewire.apply_profile(_ten_band("Second", first=-1.0), wait_seconds=0.5)
+
+    assert updated["in_place"] is True
+    assert state["commands"][0] == ("wpctl", "set-default", "107")
+    assert state["default_id"] == 107
+    assert all(command[0] == "pw-cli" for command in state["commands"][1:])
+
+
+def test_in_place_apply_falls_back_when_layout_changes(monkeypatch):
+    state, _ = _install_fake_service(monkeypatch)
+    monkeypatch.setattr(pipewire.shutil, "which", lambda tool: f"/usr/bin/{tool}")
+    pipewire.apply_profile(_ten_band("Plain", first=1.0), wait_seconds=0.5)
+    state["commands"].clear()
+
+    with_parametric = EqualizerProfile(
+        "Parametric", "arctis_nova_7", [1.0] + [0.0] * 9,
+        parametric_bands=[PeakingBand(250.0, 2.0, 2.0)],
+    )
+    updated = pipewire.apply_profile(with_parametric, wait_seconds=0.5)
+
+    assert "in_place" not in updated
+    assert ("systemctl", "--user", "restart", pipewire.ENGINE_UNIT_NAME) in state["commands"]
+    text = pipewire.engine_config_path().read_text()
+    assert text.count("label = bq_peaking") == 11
+
+
+def test_in_place_apply_falls_back_when_preamp_delta_too_large(monkeypatch):
+    state, _ = _install_fake_service(monkeypatch)
+    monkeypatch.setattr(pipewire.shutil, "which", lambda tool: f"/usr/bin/{tool}")
+    pipewire.apply_profile(_ten_band("Deep", preamp_db=-12.0), wait_seconds=0.5)
+    state["commands"].clear()
+
+    updated = pipewire.apply_profile(_ten_band("Boost", preamp_db=12.0), wait_seconds=0.5)
+
+    # 24 dB of preamp change is beyond the stream volume range (max +20 dB): restart instead.
+    assert "in_place" not in updated
+    assert ("systemctl", "--user", "restart", pipewire.ENGINE_UNIT_NAME) in state["commands"]
+
+
+def test_in_place_apply_falls_back_when_state_has_no_layout(monkeypatch):
+    state, _ = _install_fake_service(monkeypatch)
+    monkeypatch.setattr(pipewire.shutil, "which", lambda tool: f"/usr/bin/{tool}")
+    pipewire.apply_profile(_ten_band("Old", first=1.0), wait_seconds=0.5)
+    saved = json.loads(pipewire.engine_state_path().read_text())
+    saved.pop("bands_layout")
+    saved.pop("engine_preamp_db")
+    pipewire.engine_state_path().write_text(json.dumps(saved))
+    state["commands"].clear()
+
+    updated = pipewire.apply_profile(_ten_band("New", first=-1.0), wait_seconds=0.5)
+
+    assert "in_place" not in updated
+    assert ("systemctl", "--user", "restart", pipewire.ENGINE_UNIT_NAME) in state["commands"]
+    saved = json.loads(pipewire.engine_state_path().read_text())
+    assert "bands_layout" in saved and saved["profile"] == "New"
+
+
+def test_in_place_apply_falls_back_when_controls_fail(monkeypatch):
+    state, _ = _install_fake_service(monkeypatch)
+    monkeypatch.setattr(pipewire.shutil, "which", lambda tool: f"/usr/bin/{tool}")
+    pipewire.apply_profile(_ten_band("First", first=1.0), wait_seconds=0.5)
+    real_run = pipewire._run_command
+
+    def failing_pw_cli(command, *, timeout=10.0, check=True):
+        if command and command[0] == "pw-cli":
+            state["commands"].append(tuple(command))
+            raise pipewire.PipeWireError("pw-cli failed")
+        return real_run(command, timeout=timeout, check=check)
+
+    monkeypatch.setattr(pipewire, "_run_command", failing_pw_cli)
+    state["commands"].clear()
+
+    updated = pipewire.apply_profile(_ten_band("Second", first=-2.0), wait_seconds=0.5)
+
+    assert "in_place" not in updated
+    assert ("systemctl", "--user", "restart", pipewire.ENGINE_UNIT_NAME) in state["commands"]
+    saved = json.loads(pipewire.engine_state_path().read_text())
+    assert saved["profile"] == "Second" and not saved.get("in_place")
+    assert updated["running"] is True
+
+
+def test_list_output_devices_excludes_audiolab_and_puts_default_first():
+    dump = [
+        _node(47, "alsa_output.usb-headset", "Audio/Sink"),
+        _node(141, "alsa_output.hdmi", "Audio/Sink"),
+        _node(73, pipewire.ENGINE_INPUT_NODE, "Audio/Sink"),
+        _node(108, pipewire.ENGINE_OUTPUT_NODE, "Stream/Output/Audio"),
+        _node(60, pipewire.ENGINE_INPUT_NODE, "Audio/Source"),
+        _metadata("alsa_output.hdmi"),
+    ]
+    devices = pipewire.list_output_devices(dump)
+    assert [device["name"] for device in devices] == ["alsa_output.hdmi", "alsa_output.usb-headset"]
+    assert devices[0]["is_default"] is True and devices[1]["is_default"] is False
+    assert devices[0]["description"] == "alsa_output.hdmi"
+
+
+def test_status_reports_target_presence_and_output_link(monkeypatch):
+    state, hardware = _install_fake_pipewire(monkeypatch)
+    pipewire.apply_profile(_ten_band("Game", first=2.0), wait_seconds=0.5)
+
+    status = pipewire.get_pipewire_status()
+    assert status["target_sink"] == hardware
+    assert status["target_present"] is True
+    assert status["output_link_targets"] == [hardware]
+    assert status["output_linked"] is True
+
+    # Simulate the output device (USB dongle) disappearing.
+    state["sinks"].pop(47)
+    missing = pipewire.get_pipewire_status()
+    assert missing["running"] is True
+    assert missing["target_present"] is False
+    assert missing["output_linked"] is False
+
+    # ...and coming back.
+    state["sinks"][47] = hardware
+    back = pipewire.get_pipewire_status()
+    assert back["target_present"] is True
+    assert back["output_link_targets"] == [hardware]
+    assert back["output_linked"] is True
+
+
+def _port(port_id, node_id, name, direction):
+    return {
+        "id": port_id,
+        "type": "PipeWire:Interface:Port",
+        "info": {"props": {"node.id": node_id, "port.name": name, "port.direction": direction}},
+    }
+
+
+def _stream_dump(*, with_ports=False):
+    dump = [
+        _node(47, "alsa_output.usb-headset", "Audio/Sink"),
+        _node(73, pipewire.ENGINE_INPUT_NODE, "Audio/Sink"),
+        _node(108, pipewire.ENGINE_OUTPUT_NODE, "Stream/Output/Audio"),
+        _node(200, "Spotify", "Stream/Output/Audio"),
+        _node(201, "mpv", "Stream/Output/Audio"),
+        _node(202, "pavucontrol", "Stream/Input/Audio"),
+        _link(108, 47),
+        _link(200, 47),
+        {**_link(200, 47), "id": 1101},  # second channel link of the same stream
+        {**_link(201, 73), "id": 1102},
+    ]
+    if with_ports:
+        dump.extend([
+            _port(301, 200, "output_FL", "out"),
+            _port(302, 200, "output_FR", "out"),
+            _port(311, 73, "playback_FL", "in"),
+            _port(312, 73, "playback_FR", "in"),
+            _port(313, 73, "monitor_FL", "out"),
+        ])
+    return dump
+
+
+def _install_fake_stream_env(monkeypatch, dump, *, pactl=True, apply_moves=True):
+    commands = []
+
+    def relink(stream_id):
+        dump[:] = [
+            obj for obj in dump
+            if not (obj.get("type") == "PipeWire:Interface:Link"
+                    and (obj.get("info") or {}).get("output-node-id") == stream_id)
+        ]
+        dump.append({
+            "id": 1500 + stream_id,
+            "type": "PipeWire:Interface:Link",
+            "info": {"output-node-id": stream_id, "input-node-id": 73, "state": "active"},
+        })
+
+    def fake_run(command, *, timeout=10.0, check=True):
+        commands.append(tuple(command))
+        if command[:3] == ["pactl", "list", "sink-inputs"]:
+            listing = (
+                'Sink Input #55\n\tSink: 1491\n\tProperties:\n'
+                '\t\tmedia.name = "Gaming Music"\n\t\tobject.id = "200"\n'
+            )
+            return subprocess.CompletedProcess(command, 0, listing, "")
+        if apply_moves and command[:2] == ["pactl", "move-sink-input"]:
+            relink(200)
+        elif apply_moves and command[:2] == ["pw-link", "-d"]:
+            dump[:] = [obj for obj in dump if obj.get("id") != int(command[2])]
+        elif apply_moves and command[0] == "pw-link" and len(command) == 3:
+            dump.append({
+                "id": 2100 + len(commands),
+                "type": "PipeWire:Interface:Link",
+                "info": {"output-node-id": 200, "input-node-id": 73, "state": "active"},
+            })
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    def fake_which(tool):
+        if tool == "pactl" and not pactl:
+            return None
+        return f"/usr/bin/{tool}"
+
+    monkeypatch.setattr(pipewire, "_require_available", lambda: None)
+    monkeypatch.setattr(pipewire, "pipewire_available", lambda: True)
+    monkeypatch.setattr(pipewire, "get_pipewire_status", lambda: {"running": True})
+    # Each call returns a snapshot, like the real pw-dump subprocess does.
+    monkeypatch.setattr(pipewire, "_pw_dump", lambda: [dict(obj) for obj in dump])
+    monkeypatch.setattr(pipewire, "_run_command", fake_run)
+    monkeypatch.setattr(pipewire.shutil, "which", fake_which)
+    return commands
+
+
+def test_move_streams_to_audiolab_uses_pactl_for_pulse_streams(monkeypatch):
+    commands = _install_fake_stream_env(monkeypatch, _stream_dump())
+    result = pipewire.move_streams_to_audiolab()
+
+    assert result["ok"] is True
+    assert result["count"] == 1 and result["moved"] == ["Spotify"] and result["failed"] == []
+    # mpv is already on AudioLab, pavucontrol is a capture stream and the engine
+    # output is AudioLab's own stream: none of them are touched.
+    assert commands == [
+        ("pactl", "list", "sink-inputs"),
+        ("pactl", "move-sink-input", "55", pipewire.ENGINE_INPUT_NODE),
+    ]
+
+
+def test_move_streams_to_audiolab_falls_back_to_pw_link(monkeypatch):
+    dump = _stream_dump(with_ports=True)
+    commands = _install_fake_stream_env(monkeypatch, dump, pactl=False)
+    result = pipewire.move_streams_to_audiolab()
+
+    assert result["count"] == 1 and result["moved"] == ["Spotify"]
+    assert commands == [
+        ("pw-link", "-d", "1100"),
+        ("pw-link", "-d", "1101"),
+        ("pw-link", "Spotify:output_FL", f"{pipewire.ENGINE_INPUT_NODE}:playback_FL"),
+        ("pw-link", "Spotify:output_FR", f"{pipewire.ENGINE_INPUT_NODE}:playback_FR"),
+    ]
+
+
+def test_move_streams_to_audiolab_noop_when_everything_already_routed(monkeypatch):
+    dump = [
+        _node(47, "alsa_output.usb-headset", "Audio/Sink"),
+        _node(73, pipewire.ENGINE_INPUT_NODE, "Audio/Sink"),
+        _node(108, pipewire.ENGINE_OUTPUT_NODE, "Stream/Output/Audio"),
+        _node(201, "mpv", "Stream/Output/Audio"),
+        _link(108, 47),
+        _link(201, 73),
+    ]
+    commands = _install_fake_stream_env(monkeypatch, dump)
+    result = pipewire.move_streams_to_audiolab()
+    assert result == {"ok": True, "moved": [], "failed": [], "count": 0}
+    assert commands == []
+
+
+def test_move_streams_to_audiolab_requires_running_engine(monkeypatch):
+    monkeypatch.setattr(pipewire, "_require_available", lambda: None)
+    monkeypatch.setattr(pipewire, "pipewire_available", lambda: True)
+    monkeypatch.setattr(pipewire, "get_pipewire_status", lambda: {"running": False})
+
+    with pytest.raises(pipewire.PipeWireError, match="not running"):
+        pipewire.move_streams_to_audiolab()
+
+
+def test_parse_pactl_sink_inputs_handles_several_streams():
+    text = (
+        'Sink Input #55\n\tSink: 1491\n\tProperties:\n'
+        '\t\tmedia.name = "Spotify"\n\t\tobject.id = "200"\n'
+        'Sink Input #56\n\tSink: 12364\n\tProperties:\n'
+        '\t\tobject.id = "201"\n'
+    )
+    records = pipewire._parse_pactl_sink_inputs(text)
+    assert records == [
+        {"index": "55", "node_id": 200, "name": "Spotify"},
+        {"index": "56", "node_id": 201, "name": "stream 201"},
+    ]
+
+
+def test_cli_devices_lists_output_devices(monkeypatch, capsys):
+    monkeypatch.setattr(pipewire, "list_output_devices", lambda: [
+        {"id": 47, "name": "alsa_output.usb-headset", "description": "Headset", "is_default": True},
+    ])
+    assert pipewire.main(["devices"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out == [{"id": 47, "name": "alsa_output.usb-headset", "description": "Headset", "is_default": True}]
+
+
+def test_move_streams_reports_streams_that_did_not_move(monkeypatch):
+    monkeypatch.setattr(pipewire, "STREAM_MOVE_TIMEOUT", 0.15)
+    _install_fake_stream_env(monkeypatch, _stream_dump(), apply_moves=False)
+
+    result = pipewire.move_streams_to_audiolab()
+
+    assert result["ok"] is True
+    assert result["moved"] == [] and result["count"] == 0
+    assert result["failed"] == [
+        {"name": "Spotify", "error": "stream is still routed to alsa_output.usb-headset"},
+    ]
+
+
+def test_wait_for_stream_target_polls_until_rerouted(monkeypatch):
+    dumps = [
+        _stream_dump(),
+        [obj for obj in _stream_dump() if not (obj.get("type") == "PipeWire:Interface:Link"
+                                               and (obj.get("info") or {}).get("output-node-id") == 200)]
+        + [_link(200, 73)],
+    ]
+    monkeypatch.setattr(pipewire, "_pw_dump", lambda: dumps.pop(0) if len(dumps) > 1 else dumps[0])
+    monkeypatch.setattr(pipewire.time, "sleep", lambda seconds: None)
+
+    targets = pipewire._wait_for_stream_target(200, pipewire.ENGINE_INPUT_NODE, 1.0)
+
+    assert targets == {pipewire.ENGINE_INPUT_NODE}
