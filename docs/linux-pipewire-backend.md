@@ -136,6 +136,15 @@ Apply notes:
 - The engine output is pinned to the sink that was default before AudioLab was
   applied. If you later change hardware sinks in KDE, re-apply so the engine
   picks up the new target.
+- After the engine nodes appear, Apply verifies that `audiolab.eq_output` is
+  linked (in the PipeWire graph) to the target sink and to nothing else. If
+  WirePlumber routes the output to another sink — typically a "smart filter"
+  such as **EasyEffects with "Process all outputs" enabled**, which intercepts
+  streams aimed at the hardware sink — Apply fails, stops and disables the
+  engine, restores the previous default sink, clears state and reports the
+  interception. Stop EasyEffects (or disable its "Process all outputs" option)
+  before applying AudioLab; with both running, EasyEffects' own output follows
+  the new default sink back into AudioLab and audio loops.
 - Applying a new profile restarts the engine (service `restart` or a replaced
   child process); expect a brief gap on AudioLab's virtual sink.
 - In service mode, `systemctl --user status audiolab-eq.service` and
@@ -198,15 +207,16 @@ For a flat profile while keeping the sink alive, pass
 
 ## Verification performed
 
-- Unit tests: `tests/test_pipewire.py` (19 tests) covers rendering, validation,
+- Unit tests: `tests/test_pipewire.py` (21 tests) covers rendering, validation,
   preamp math, target pinning, default-sink parsing, apply/reapply/bypass
-  lifecycle, failure rollback, missing-tool behavior, and the fake systemd
+  lifecycle, failure rollback, output-link verification (smart-filter
+  interception and missing link), missing-tool behavior, and the fake systemd
   service lifecycle (enable/restart/disable, MainPID tracking, poststart rules).
 - UI tests: `tests/test_pipewire_ui.py` (9 tests) drives `AudioLabWindow` on
   the PipeWire backend with an in-memory engine: apply, apply failure, bypass +
   restore, restore failure, diagnostics, A/B test, auto-apply, game auto-switch.
 - Full suite on Linux (offscreen Qt, `AUDIOLAB_BACKEND=apo` for the Windows
-  tests): 113 passed. `tests/conftest.py` isolates `APPDATA`/`XDG_CONFIG_HOME`
+  tests): 115 passed. `tests/conftest.py` isolates `APPDATA`/`XDG_CONFIG_HOME`
   and stubs informational message boxes so headless runs never block.
 - Live smoke test on PipeWire 1.6.12 with a temporary null sink (default sink
   left untouched): profile preamp -6 dB + +6 dB peaking at 1 kHz, Q 1.
@@ -216,6 +226,19 @@ For a flat profile while keeping the sink alive, pass
 - Live read-only smoke of the Linux UI on the real session: window builds on
   the PipeWire backend, status reports the real default sink, and diagnostics
   list available tools and the stopped engine.
+- Live validation on the Arctis Nova 7 (EasyEffects stopped): `apply` in service
+  mode linked `audiolab.eq_output → alsa_output.usb-SteelSeries_Arctis_Nova_7-00.analog-stereo`,
+  made `audiolab.eq_input` default, and Spotify followed to it. With the
+  `Music - Pop` preset (preamp -1.5 dB, 9 bands) and the hardware volume at
+  0.51, a tone played into `audiolab.eq_input` and captured from the hardware
+  sink monitor matched the analytic filter response: 1 kHz peak 0.0995
+  (expected 0.0995) and 100 Hz peak 0.0944 (expected 0.0944).
+- Known conflict found during validation: with EasyEffects running ("Process all
+  outputs"), WirePlumber rewrote the engine output's target to
+  `easyeffects_sink`, producing a feedback loop once AudioLab's sink became
+  default. With EasyEffects stopped the target pin works; the link check now
+  detects and rolls back this case. EasyEffects must be stopped before applying
+  (and retired afterwards).
 
 ## Not in this milestone / next steps
 

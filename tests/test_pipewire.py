@@ -23,6 +23,14 @@ def _node(node_id, name, media_class):
     }
 
 
+def _link(output_node_id, input_node_id):
+    return {
+        "id": 900 + output_node_id,
+        "type": "PipeWire:Interface:Link",
+        "info": {"output-node-id": output_node_id, "input-node-id": input_node_id, "state": "active"},
+    }
+
+
 def _metadata(sink_name):
     return {
         "id": 40,
@@ -166,7 +174,7 @@ class _FakeProc:
         return self.returncode
 
 
-def _install_fake_pipewire(monkeypatch, *, fail_default_wait=False, fail_launch=False):
+def _install_fake_pipewire(monkeypatch, *, fail_default_wait=False, fail_launch=False, link_to=None):
     """Fake just enough of PipeWire for apply/bypass tests without touching audio."""
     hardware = "alsa_output.usb-headset"
     state = {
@@ -174,6 +182,8 @@ def _install_fake_pipewire(monkeypatch, *, fail_default_wait=False, fail_launch=
         "procs": {},
         "commands": [],
         "configs": [],
+        "sinks": {47: hardware, 60: "audiolab_test_null", 77: "easyeffects_sink"},
+        "link_to": 47 if link_to is None else link_to,
     }
     names_by_id = {47: hardware, 107: pipewire.ENGINE_INPUT_NODE}
 
@@ -183,7 +193,10 @@ def _install_fake_pipewire(monkeypatch, *, fail_default_wait=False, fail_launch=
         if active:
             objects.append(_node(107, pipewire.ENGINE_INPUT_NODE, "Audio/Sink"))
             objects.append(_node(108, pipewire.ENGINE_OUTPUT_NODE, "Stream/Output/Audio"))
-        objects.append(_node(47, hardware, "Audio/Sink"))
+            if state["link_to"]:
+                objects.append(_link(108, state["link_to"]))
+        for sink_id, sink_name in state["sinks"].items():
+            objects.append(_node(sink_id, sink_name, "Audio/Sink"))
         objects.append(_metadata(names_by_id[state["default_id"]]))
         return objects
 
@@ -289,7 +302,7 @@ def test_reapply_preserves_original_previous_default(monkeypatch):
 
 
 def test_apply_explicit_target_keeps_default_unchanged(monkeypatch):
-    state, hardware = _install_fake_pipewire(monkeypatch)
+    state, hardware = _install_fake_pipewire(monkeypatch, link_to=60)
     profile = EqualizerProfile("Testing", "device", [1.0] + [0.0] * 9)
 
     status = pipewire.apply_profile(
@@ -322,6 +335,32 @@ def test_apply_rejects_own_sink_as_target(monkeypatch):
             target_sink=pipewire.ENGINE_INPUT_NODE,
             wait_seconds=0.5,
         )
+
+
+def test_apply_fails_when_engine_output_is_intercepted(monkeypatch):
+    """A smart filter (e.g. EasyEffects) grabbing the output must abort apply."""
+    state, _ = _install_fake_pipewire(monkeypatch, link_to=77)
+    profile = EqualizerProfile("Loop", "device", [1.0] + [0.0] * 9)
+
+    with pytest.raises(pipewire.PipeWireError, match="intercepted"):
+        pipewire.apply_profile(profile, wait_seconds=0.5)
+
+    assert state["default_id"] == 47
+    assert ("wpctl", "set-default", "107") not in state["commands"]
+    assert not pipewire.engine_state_path().exists()
+    assert all(proc.poll() is not None for proc in state["procs"].values())
+
+
+def test_apply_fails_when_output_link_never_appears(monkeypatch):
+    state, _ = _install_fake_pipewire(monkeypatch, link_to=0)  # no link at all
+    profile = EqualizerProfile("Unlinked", "device", [1.0] + [0.0] * 9)
+
+    with pytest.raises(pipewire.PipeWireError, match="not linked"):
+        pipewire.apply_profile(
+            profile, make_default=False, target_sink="missing-sink", wait_seconds=0.2
+        )
+
+    assert not pipewire.engine_state_path().exists()
 
 
 def test_apply_failure_restores_default_and_clears_state(monkeypatch):
@@ -363,6 +402,7 @@ def _install_fake_service(monkeypatch, *, fail_restart=False):
         if state["active"]:
             objects.append(_node(107, pipewire.ENGINE_INPUT_NODE, "Audio/Sink"))
             objects.append(_node(108, pipewire.ENGINE_OUTPUT_NODE, "Stream/Output/Audio"))
+            objects.append(_link(108, 47))
         objects.append(_node(47, hardware, "Audio/Sink"))
         default_name = pipewire.ENGINE_INPUT_NODE if state["default_id"] == 107 else hardware
         objects.append(_metadata(default_name))

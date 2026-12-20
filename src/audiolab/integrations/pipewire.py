@@ -39,6 +39,7 @@ ENGINE_START_TIMEOUT = 5.0
 ENGINE_STOP_TIMEOUT = 3.0
 ENGINE_UNIT_NAME = "audiolab-eq.service"
 POSTSTART_WAIT_SECONDS = 5.0
+OUTPUT_LINK_TIMEOUT = 2.0
 
 
 class PipeWireError(RuntimeError):
@@ -437,6 +438,69 @@ def _find_sink_by_name(dump: list[dict[str, Any]], name: str) -> dict[str, Any] 
 # ---------------------------------------------------------------------------
 
 
+def _output_link_targets(dump: list[dict[str, Any]], source_name: str) -> set[str]:
+    """Return the node names that ``source_name`` currently sends audio to."""
+    source = _find_node(dump, source_name)
+    if source is None or source.get("id") is None:
+        return set()
+    source_id = int(source["id"])
+    node_names: dict[int, str] = {}
+    for obj in dump:
+        if obj.get("type") != "PipeWire:Interface:Node":
+            continue
+        entry = _node_entry(obj)
+        if entry is not None:
+            node_names[int(entry["id"])] = str(entry["name"])
+    targets: set[str] = set()
+    for obj in dump:
+        if obj.get("type") != "PipeWire:Interface:Link":
+            continue
+        info = obj.get("info") or {}
+        if info.get("output-node-id") != source_id:
+            continue
+        peer = node_names.get(info.get("input-node-id"))
+        if peer:
+            targets.add(peer)
+    return targets
+
+
+def _wait_for_output_links(
+    output_node: str,
+    target_sink: str,
+    wait_seconds: float = OUTPUT_LINK_TIMEOUT,
+) -> None:
+    """Ensure the engine output is linked to ``target_sink`` and nothing else.
+
+    WirePlumber can silently reroute a stream whose target it considers
+    handled by another "smart filter" (for example EasyEffects with "Process
+    all outputs" enabled).  If that happens to AudioLab's engine output while
+    EasyEffects' own output follows the default sink, the result is a feedback
+    loop, so this is treated as an apply failure and rolled back.
+    """
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        try:
+            dump = _pw_dump()
+        except PipeWireError:
+            dump = []
+        targets = _output_link_targets(dump, output_node)
+        wrong = sorted(name for name in targets if name != target_sink)
+        if wrong:
+            raise PipeWireError(
+                f"AudioLab's engine output was routed to {', '.join(wrong)} instead of {target_sink}. "
+                "Another audio filter (for example EasyEffects with 'Process all outputs', or another "
+                "virtual sink) intercepted it; stop that app and apply again."
+            )
+        if target_sink in targets:
+            return
+        if time.monotonic() >= deadline:
+            raise PipeWireError(
+                f"AudioLab's engine output is not linked to {target_sink}; no playback link appeared. "
+                "Check that the output device is present and try again."
+            )
+        time.sleep(0.1)
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
@@ -730,6 +794,11 @@ def _stop_engine_internal(*, restore_default: bool) -> dict[str, Any]:
                 if current == ENGINE_INPUT_NODE and _find_sink_by_name(dump, previous):
                     _restore_default_sink(previous)
                     restored_sink = previous
+                elif current == previous and state.get("make_default"):
+                    # AudioLab's sink was the default until the engine stopped;
+                    # WirePlumber already fell back to the previous device, so
+                    # report that outcome instead of "nothing restored".
+                    restored_sink = previous
             except PipeWireError:
                 restored_sink = None
     _clear_state()
@@ -850,6 +919,14 @@ def apply_profile(
         else:
             proc = _launch_engine(config_path_file, log_path, config.profile_name)
         dump = _wait_for_nodes(proc, log_path, wait_seconds)
+        if output_target:
+            # Never make AudioLab's sink default unless the engine output is
+            # really linked to the chosen device: WirePlumber may hand the
+            # stream to another "smart filter" (EasyEffects) instead, which
+            # combined with that filter following the default = feedback loop.
+            _wait_for_output_links(
+                ENGINE_OUTPUT_NODE, output_target, min(OUTPUT_LINK_TIMEOUT, wait_seconds)
+            )
         if make_default:
             input_node = _find_node(dump, ENGINE_INPUT_NODE, "Audio/Sink")
             if input_node is None or input_node.get("id") is None:
