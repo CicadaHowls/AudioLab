@@ -58,7 +58,7 @@ def test_get_spotify_playback_while_playing_reads_metadata(monkeypatch):
     playback = spotify.get_spotify_playback()
 
     assert playback == spotify.SpotifyPlayback(
-        status="Playing", artists=("The Weeknd", "Daft Punk"), title="Blinding Lights")
+        status="Playing", artists=("The Weeknd", "Daft Punk"), title="Blinding Lights", track_id="abc")
     assert playback.playing is True
     assert playback.artist == "The Weeknd, Daft Punk"
     assert [call[-1] for call in calls] == ["PlaybackStatus", "Metadata"]
@@ -175,3 +175,70 @@ def test_profile_spotify_fields_round_trip_with_defaults():
     assert again.spotify_profile is True
     assert again.spotify_artists == ["The Weeknd", "Daft Punk"]
     assert EqualizerProfile.from_dict({"name": "x", "device_id": "y", "spotify_artists": "A, B"}).spotify_artists == ["A", "B"]
+
+
+def test_parse_track_id_supports_spotify_formats():
+    def meta(**data):
+        return {"type": "a{sv}", "data": data}
+
+    assert spotify.parse_track_id(meta(**{"mpris:trackid": {"type": "s", "data": "/com/spotify/track/0VjIjW4GlUZAMYd2vXMi3b"}})) == "0VjIjW4GlUZAMYd2vXMi3b"
+    assert spotify.parse_track_id(meta(**{"xesam:url": {"type": "s", "data": "https://open.spotify.com/track/abc123XYZ?si=foo"}})) == "abc123XYZ"
+    assert spotify.parse_track_id(meta(**{"mpris:trackid": {"type": "s", "data": "spotify:track:xyz"}})) == "xyz"
+    assert spotify.parse_track_id(meta(**{"mpris:trackid": {"type": "s", "data": "/com/spotify/track/../bad path"}})) == ""
+    assert spotify.parse_track_id(meta(**{"xesam:title": {"type": "s", "data": "No id"}})) == ""
+    assert spotify.parse_track_id(None) == ""
+
+
+def test_matches_genre_whole_word_and_normalized():
+    profile = EqualizerProfile("Rap", "arctis_nova_7", [0.0] * 10, spotify_genres=["rap"])
+    assert spotify.matched_genre_for_profile(profile, ["pop rap"]) == "rap"
+    # "rap" must not match "trap" (word boundaries, not substrings).
+    assert spotify.matched_genre_for_profile(profile, ["trap", "edm trap"]) is None
+
+    rock = EqualizerProfile("Rock", "arctis_nova_7", [0.0] * 10, spotify_genres=["Rock"])
+    assert spotify.matched_genre_for_profile(rock, ["hard rock", "classic rock"]) == "rock"
+    assert spotify.matched_genre_for_profile(rock, ["rock and roll"]) == "rock"
+
+    hiphop = EqualizerProfile("HipHop", "arctis_nova_7", [0.0] * 10, spotify_genres=["hip hop"])
+    assert spotify.matched_genre_for_profile(hiphop, ["Hip-Hop", "hip-hop"]) == "hip hop"
+
+    rb = EqualizerProfile("RnB", "arctis_nova_7", [0.0] * 10, spotify_genres=["r&b"])
+    assert spotify.matched_genre_for_profile(rb, ["R&B", "r&b"]) == "r&b"
+
+    assert spotify.matched_genre_for_profile(rock, []) is None
+    assert spotify.matched_genre_for_profile(EqualizerProfile("Plain", "arctis_nova_7", [0.0] * 10), ["rock"]) is None
+
+
+def test_select_spotify_profile_priority_artist_then_genre_then_plain_tag():
+    base = EqualizerProfile("Listening", "arctis_nova_7", [0.0] * 10)
+    plain = EqualizerProfile("Spotify Pop", "arctis_nova_7", [1.0] * 10, spotify_profile=True)
+    genre = EqualizerProfile("Spotify Rock", "arctis_nova_7", [2.0] * 10, spotify_genres=["rock"])
+    artist = EqualizerProfile("Spotify Queen", "arctis_nova_7", [3.0] * 10, spotify_artists=["Queen"])
+    profiles = [base, plain, genre, artist]
+    playing = spotify.SpotifyPlayback("Playing", ("Somebody Else",), "Track", "track1")
+    queen = spotify.SpotifyPlayback("Playing", ("Queen",), "Bohemian Rhapsody", "track2")
+
+    # No genres: plain tag.
+    assert spotify.select_spotify_profile(profiles, playing, "arctis_nova_7") is plain
+    # Genre match beats plain tag...
+    assert spotify.select_spotify_profile(profiles, playing, "arctis_nova_7", genres=["hard rock"]) is genre
+    # ...but an artist mapping still beats a genre match.
+    assert spotify.select_spotify_profile(profiles, queen, "arctis_nova_7", genres=["hard rock"]) is artist
+    # Paused/stopped never matches, even with genres.
+    assert spotify.select_spotify_profile(profiles, spotify.SpotifyPlayback("Paused", ("Queen",), "X"), "arctis_nova_7", genres=["rock"]) is None
+    # Genre mapping respects the device.
+    assert spotify.select_spotify_profile([base, genre], playing, "momentum_5", genres=["rock"]) is None
+
+
+def test_profile_spotify_genres_round_trip_and_normalization():
+    profile = EqualizerProfile("Rock", "arctis_nova_7", spotify_genres=["Rock", "Metal"])
+    again = EqualizerProfile.from_dict(profile.to_dict())
+    assert again.spotify_genres == ["rock", "metal"]
+    assert EqualizerProfile.from_dict({"name": "x", "device_id": "y"}).spotify_genres == []
+    assert EqualizerProfile.from_dict({"name": "x", "device_id": "y", "spotify_genres": "Jazz, Blues"}).spotify_genres == ["jazz", "blues"]
+
+
+def test_split_terms_handles_genres_and_artists():
+    assert spotify.split_terms(" Rock ,  Alternative Rock;rock ") == ["Rock", "Alternative Rock", "rock"]
+    assert spotify.split_artists(" Queen, AC/DC ") == ["Queen", "AC/DC"]
+    assert spotify.split_terms("") == []

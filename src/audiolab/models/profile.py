@@ -24,9 +24,11 @@ class EqualizerProfile:
     game_executable: str = ""
     apo_device_pattern: str = ""
     # Spotify auto-switch tags (Linux MPRIS): use this profile while Spotify
-    # plays, optionally only for the listed artists.
+    # plays, optionally only for the listed artists or for tracks whose
+    # artist genres (Spotify Web API) contain one of spotify_genres.
     spotify_profile: bool = False
     spotify_artists: list[str] = field(default_factory=list)
+    spotify_genres: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -38,6 +40,10 @@ class EqualizerProfile:
         if isinstance(raw_artists, str):
             raw_artists = raw_artists.split(",")
         artists = [" ".join(str(a).split()) for a in raw_artists if str(a).strip()]
+        raw_genres = data.get("spotify_genres") or []
+        if isinstance(raw_genres, str):
+            raw_genres = raw_genres.split(",")
+        genres = [" ".join(str(g).casefold().split()) for g in raw_genres if str(g).strip()]
         return cls(
             name=str(data["name"]), device_id=str(data["device_id"]),
             graphic_gains=[float(v) for v in data.get("graphic_gains", [0.0] * 10)],
@@ -47,6 +53,7 @@ class EqualizerProfile:
             apo_device_pattern=str(data.get("apo_device_pattern", "")),
             spotify_profile=bool(data.get("spotify_profile", False)),
             spotify_artists=artists,
+            spotify_genres=genres,
         )
 
 
