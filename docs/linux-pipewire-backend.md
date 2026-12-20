@@ -297,26 +297,40 @@ module, network access or Spotify account is needed
   lookup below) > the plain `spotify_profile` tag. Nothing is applied while
   Spotify is paused, stopped, not running, or when no profile on the current
   headset is tagged.
-- **Optional genre layer (Spotify Web API, plan B):** `src/audiolab/services/
-  spotify_genres.py` resolves the playing track's artist genres. The track id
-  comes straight from MPRIS (`mpris:trackid` / `xesam:url`), then
-  `GET /v1/tracks/{id}` → artists → `GET /v1/artists/{id}` → `genres`, using
-  the client-credentials flow (no user login, no browser redirect) with the
-  user's own free Spotify developer app credentials in
-  `~/.config/AudioLab/spotify_web_api.json` (`{"client_id": "...",
-  "client_secret": "..."}`, mode 600). The secret is never logged, shown in
-  the UI or put in the repo; the token is kept in memory only and artist
-  genres are cached in `spotify_web_cache.json` (mode 600; artist ids per
-  track 7 days, genres per artist 30 days) so repeated plays need no network.
-  Without credentials the lookup is skipped entirely (no network access) and
-  genre tags are ignored; the tag box shows "Spotify Web API: not set up" /
-  "configured". CLI: `PYTHONPATH=src .venv/bin/python -m
+- **Optional genre layer (plan B):** `src/audiolab/services/spotify_genres.py`
+  resolves the playing track's genres. Artist names come from Spotify's MPRIS
+  metadata (`xesam:artist`), and - when the user's own free Spotify developer
+  app credentials exist in `~/.config/AudioLab/spotify_web_api.json`
+  (`{"client_id": "...", "client_secret": "..."}`, mode 600, client-credentials
+  flow, no user login or redirect) - from `GET /v1/tracks/{id}` for the track
+  id in MPRIS (`mpris:trackid` / `xesam:url`), which is more reliable for
+  collaboration tracks. The secret is never logged, shown in the UI or put in
+  the repo; the token is kept in memory only. That Spotify step is best effort:
+  a failure falls back to the MPRIS artist names, and without credentials no
+  Spotify network call is made at all.
+  **Genres come from the iTunes Search API** (`itunes.apple.com/search`, no
+  account or key), because Spotify has removed the `genres` field from artist,
+  album and search responses for new Web API apps (verified live: the artist
+  objects returned only `external_urls`, `href`, `id`, `images`, `name`, `type`,
+  `uri`). The lookup searches `<artist> <title>` in the US store, keeps results
+  whose `artistName` matches the requested artist (exact title matches first),
+  and uses their `primaryGenreName` (e.g. "Rock", "Hip-Hop/Rap", "R&B/Soul",
+  "Electronic", "Pop"). A second query without the title runs when nothing
+  matched. Results are cached in `genre_cache.json` (mode 600; Spotify track
+  artist names 7 days, iTunes genres per artist 30 days; pre-iTunes cache
+  entries without a `source` field are ignored) so repeated plays need no
+  network after the first lookup per artist. Lookup only runs while Spotify
+  plays and at least one saved profile on the current headset has genre tags;
+  the tag box status line says "Genre lookup: on - artist names from your
+  Spotify developer app (...), genres from the iTunes Search API (...)" or
+  "Genre lookup: on - artist/title from Spotify's MPRIS metadata ... Optional:
+  a Spotify developer app (...)". CLI: `PYTHONPATH=src .venv/bin/python -m
   audiolab.services.spotify_genres [track-id-or-link]` prints the genres (or
   the error) for a track or for whatever Spotify is playing, never the secret.
   Lookups run in a background `_SpotifyGenreWorker`; while a lookup for the
   current track is in flight the watcher shows "Looking up genres..." and
   waits instead of first applying the plain-tag profile. A failed lookup
-  (rate limit, network, bad credentials) is noted in the Spotify status line
+  (rate limit, network, service error) is noted in the Spotify status line
   ("| genre lookup failed: ..."), is not retried for that track, and
   selection falls back to artist mapping / plain tag. A result for a track
   that is no longer playing is ignored.
@@ -408,10 +422,11 @@ For a flat profile while keeping the sink alive, pass
   in-place apply path, genre layer: waits for a pending lookup instead of
   applying the plain tag, applies the genre-mapped profile with "(genre: ...)",
   handles a result delivered synchronously, skips lookups when no profile has
-  genre tags or the Web API is not set up, no lookup while paused, ignores a
-  stale result after the track changes, falls back to the plain tag and shows
-  "genre lookup failed" on error without retrying that track, genre tag
-  controls + Web API status text, enabling with only a genre-tagged profile).
+  genre tags, runs without a Spotify developer app and without a track id, no
+  lookup while paused, ignores a stale result after the track changes, falls
+  back to the plain tag and shows "genre lookup failed" on error without
+  retrying that track, genre tag controls + genre lookup status text, enabling
+  with only a genre-tagged profile).
 - Unit tests: `tests/test_spotify_mpris.py` (19 tests) covers `busctl` JSON
   parsing (playback status, metadata, missing fields, track id from
   `mpris:trackid` / `xesam:url` / `spotify:track:` URI), read-only MPRIS
@@ -422,20 +437,27 @@ For a flat profile while keeping the sink alive, pass
   genre matching (whole-word, punctuation/case normalization, multi-word,
   "rap" not matching "trap"), term-list cleaning and profile round-trip/
   defaults of the Spotify fields.
-- Unit tests: `tests/test_spotify_genres.py` (27 tests) covers local
+- Unit tests: `tests/test_spotify_genres.py` (30 tests) covers local
   credentials (missing file, malformed JSON, missing fields, secret hidden in
-  `repr` and error text), `lookup_track_genres` with a fake HTTP layer (track
-  + artists fetched, lowercased/sorted genres, cache file written with mode
-  600, cached second lookup makes no requests, partial cache reuse, stale
-  cache refresh, 404 artist skipped, API errors propagate without bad cache
-  entries, `use_cache=False` neither reads nor writes the cache), readable
-  HTTP/network errors (bad credentials, 429 rate limit, 5xx, unreachable),
-  token request (POST `grant_type=client_credentials`, Basic auth header,
-  cached until near expiry, refreshed after expiry, missing token error),
-  the `lookup_spotify_genres` wrapper and the CLI (`main`) including track-id
-  parsing from links/URIs.
+  `repr` and error text), Spotify track artist names (`_spotify_track` faked:
+  names fetched, cached in `genre_cache.json` with mode 600, cached second
+  call makes no request, stale and pre-iTunes cache entries ignored,
+  `use_cache=False` neither reads nor writes the cache), iTunes genre picking
+  (artist and title matching, case/whitespace normalization, partial artist
+  names, unrelated results never guessed, remix titles still accepted),
+  `lookup_artist_genres` (query term, caching and reuse across songs, retry
+  without the title, empty results cached, stale/foreign cache entries
+  ignored, no cache writes with `use_cache=False`), `lookup_genres` (MPRIS
+  artists without Spotify credentials, Spotify track names preferred when
+  credentials exist, Spotify failure falls back to MPRIS names, track id with
+  no artist, iTunes errors raised, non-playing/empty metadata skipped),
+  readable HTTP/network errors (bad credentials, 429, 5xx, unreachable,
+  generic iTunes errors without credential wording), token request (POST
+  `grant_type=client_credentials`, Basic auth header, cached until near
+  expiry, refreshed after expiry, missing token error) and the CLI (`main`),
+  including track-id parsing from links/URIs.
 - Full suite on Linux (offscreen Qt, `AUDIOLAB_BACKEND=apo` for the Windows
-  tests): 228 passed. `tests/conftest.py` isolates `APPDATA`/`XDG_CONFIG_HOME`
+  tests): 237 passed. `tests/conftest.py` isolates `APPDATA`/`XDG_CONFIG_HOME`
   and stubs informational message boxes so headless runs never block.
 - Live smoke test on PipeWire 1.6.12 with a temporary null sink (default sink
   left untouched): profile preamp -6 dB + +6 dB peaking at 1 kHz, Q 1.
@@ -504,16 +526,25 @@ For a flat profile while keeping the sink alive, pass
   present and the engine was untouched. A live Spotify *playing* switch was
   not triggered automatically during validation; the selection/watcher logic
   is covered by the fake-MPRIS unit and UI tests.
-- Spotify genre layer on the reference machine: the live UI lists six saved
-  profiles ("Personal listening profile", "Spotify - Pop", "Spotify - The
-  Weeknd", "Spotify - Daft Punk", "Spotify - Rock", "Spotify - Electronic")
-  with their artist/genre tags shown in the tag box, and the Web API status
-  reads "not set up - genre tags are ignored" pointing at
-  `~/.config/AudioLab/spotify_web_api.json`; the CLI reports the same and
-  exits 2 without touching the network. **The real Spotify Web API calls
-  (token + track/artist genre fetch) have not been exercised live yet** -
-  they need the user's own developer app credentials; the HTTP/token/caching
-  paths are covered by tests with faked HTTP.
+- Spotify genre layer on the reference machine (live): the user's Spotify
+  developer app credentials were saved locally (`spotify_web_api.json`, mode
+  600) and the real API was exercised from the CLI. The token request and
+  `GET /v1/tracks/{id}` succeed (The Weeknd, Rick Astley), but Spotify's artist
+  object has no `genres` field at all (also absent from album and search
+  responses), so genres now come from iTunes Search. Live CLI results:
+  `.../track/0VjIjW4GlUZAMYd2vXMi3b` → `Genres: electronic, r&b/soul` (track
+  artists The Weeknd via Spotify, cached in `genre_cache.json` mode 600), and
+  `.../track/4cOdK2wGLETKBW3PvgPWqT` → `Genres: pop`. MusicBrainz search was
+  tried first and was returning 503 "currently busy" (search shedding), so it
+  is not used. The old `spotify_web_cache.json` (empty-genre entries from the
+  removed artist-genres code) was deleted. The restarted UI shows the Spotify
+  tag box with `rock, metal, hard rock, alternative rock, punk` for "Spotify -
+  Rock" and the status "Genre lookup: on - artist names from your Spotify
+  developer app (...), genres from the iTunes Search API (Spotify no longer
+  returns genres to new apps). Looked up only while Spotify plays and cached
+  locally." The live watcher was verified by the user with plan A; a real
+  playing track's genre-driven switch is exercised through the same code path
+  as artist switching and covered by the fake-worker UI tests.
 
 ## Not in this milestone / next steps
 
@@ -524,13 +555,12 @@ For a flat profile while keeping the sink alive, pass
   and loud phases (`verify` also plays the tone once per phase with no
   crossfade); normal Apply/profile changes update in place when the band layout
   is unchanged.
-- **Spotify genre lookup live verification:** the plan B code is complete and
-  tested with faked HTTP, but a real end-to-end run needs the user to create a
-  free Spotify developer app and save its Client ID/Secret in
-  `~/.config/AudioLab/spotify_web_api.json` (never in chat or the repo).
-  Spotify can also change which Web API fields/endpoints a new app may use;
-  if `/v1/artists/{id}` returns an error the status line shows it and
-  selection falls back to artist mappings / plain tag.
+- **Spotify genre lookup:** genres come from the iTunes Search API because
+  Spotify no longer returns artist genres to new Web API apps; iTunes gives
+  one coarse primary genre per song, and its results are keyed per artist
+  (cached 30 days), so a track can occasionally get a slightly off genre or
+  none at all (for example classical/soundtrack). Artist mappings and the
+  plain Spotify tag remain the fallbacks.
 - **Word/region-aware Spotify title matching** is not done; artist matching is
   exact (case/whitespace-insensitive) against Spotify's `xesam:artist` list.
 - **Formats other than stereo** (currently fixed 2-channel `FL FR`).

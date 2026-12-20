@@ -1055,7 +1055,7 @@ class FakeGenreWorker:
         return False
 
 
-def _genre_window(qtbot, monkeypatch, playback, *, web_configured=True, extra_profiles=()):
+def _genre_window(qtbot, monkeypatch, playback, extra_profiles=()):
     from audiolab.services.spotify_mpris import SpotifyPlayback
 
     base = EqualizerProfile("Listening", "arctis_nova_7", [0.0] * 10)
@@ -1068,7 +1068,6 @@ def _genre_window(qtbot, monkeypatch, playback, *, web_configured=True, extra_pr
     FakeGenreWorker.instances = []
     FakeGenreWorker.auto_result = None
     monkeypatch.setattr(main_window, "_SpotifyGenreWorker", FakeGenreWorker)
-    monkeypatch.setattr(main_window.spotify_genres, "web_api_configured", lambda: web_configured)
     current = [playback]
 
     def fake_playback():
@@ -1127,34 +1126,40 @@ def test_spotify_genre_result_delivered_synchronously_still_applies(qtbot, monke
     window.spotify_timer.stop()
 
 
-def test_spotify_genre_lookup_skipped_without_genre_tags_or_web_api(qtbot, monkeypatch):
-    from audiolab.services.spotify_mpris import SpotifyPlayback
-
-    playback = SpotifyPlayback("Playing", ("Some Band",), "Song", "track-1")
-    # Genre tags exist, but the Web API is not set up: no lookup, plain tag applies.
-    window, backend, base, plain, rock, jazz, calls = _genre_window(
-        qtbot, monkeypatch, playback, web_configured=False)
-    window.auto_spotify_switch.setChecked(True)
-
-    assert FakeGenreWorker.instances == []
-    assert window.profile is plain
-    assert "Active Spotify profile: Spotify - Pop | Spotify: Song - Some Band" in window.spotify_status.text()
-    window.spotify_timer.stop()
-
-
-def test_spotify_genre_lookup_skipped_when_no_saved_profile_has_genre_tags(qtbot, monkeypatch):
+def test_spotify_genre_lookup_runs_without_spotify_development_app(qtbot, monkeypatch):
+    """Genres come from iTunes using MPRIS artist/title, so no developer app is required."""
     from audiolab.services.spotify_mpris import SpotifyPlayback
 
     playback = SpotifyPlayback("Playing", ("Some Band",), "Song", "track-1")
     window, backend, base, plain, rock, jazz, calls = _genre_window(qtbot, monkeypatch, playback)
-    window.profiles = [base, plain]
-    window._refresh_profile_choices(base.name)
+    monkeypatch.setattr(main_window.spotify_genres, "web_api_configured", lambda: False)
 
     window.auto_spotify_switch.setChecked(True)
 
-    assert FakeGenreWorker.instances == []
-    assert window.profile is plain
-    assert "Active Spotify profile: Spotify - Pop | Spotify: Song - Some Band" in window.spotify_status.text()
+    assert len(FakeGenreWorker.instances) == 1
+    worker = FakeGenreWorker.instances[-1]
+    assert worker.key == "track-1" and worker.playback == playback
+    assert "Looking up genres..." in window.spotify_status.text()
+    assert backend.applied == []
+
+    worker.finish(["rock"])
+    assert window.profile is rock
+    assert "Active Spotify profile: Spotify - Rock (genre: rock)" in window.spotify_status.text()
+    window.spotify_timer.stop()
+
+
+def test_spotify_genre_lookup_runs_even_without_track_id(qtbot, monkeypatch):
+    """MPRIS artist/title alone are enough for the iTunes genre lookup."""
+    from audiolab.services.spotify_mpris import SpotifyPlayback
+
+    window, backend, base, plain, rock, jazz, calls = _genre_window(
+        qtbot, monkeypatch, SpotifyPlayback("Playing", ("Some Band",), "Song"))
+    window.auto_spotify_switch.setChecked(True)
+
+    assert len(FakeGenreWorker.instances) == 1
+    assert FakeGenreWorker.instances[-1].key == "Some Band|Song"
+    FakeGenreWorker.instances[-1].finish(["jazz"])
+    assert window.profile is jazz
     window.spotify_timer.stop()
 
 
@@ -1221,14 +1226,16 @@ def test_spotify_genre_tags_controls_and_web_status(qtbot, monkeypatch):
     window._spotify_genres_changed(window.spotify_genres_edit.text())
     assert profile.spotify_genres == ["Rock", "Metal"]
     assert "spotify_web_api.json" in window.spotify_web_status.text()
-    assert "not set up" in window.spotify_web_status.text()
+    assert "Genre lookup: on" in window.spotify_web_status.text()
+    assert "iTunes Search API" in window.spotify_web_status.text()
+    assert "Optional" in window.spotify_web_status.text()
 
     monkeypatch.setattr(main_window.spotify_genres, "web_api_configured", lambda: True)
     other = EqualizerProfile("Rock", profile.device_id, [0.0] * 10, spotify_genres=["rock", "hard rock"])
     window._load_profile_into_ui(other)
     assert window.spotify_genres_edit.text() == "rock, hard rock"
-    assert "configured" in window.spotify_web_status.text()
-    assert "not set up" not in window.spotify_web_status.text()
+    assert "artist names from your Spotify developer app" in window.spotify_web_status.text()
+    assert "Optional" not in window.spotify_web_status.text()
 
 
 def test_spotify_auto_switch_can_be_enabled_with_only_genre_tags(qtbot, monkeypatch):
