@@ -29,7 +29,7 @@ from audiolab.services.spotify_mpris import (
     SpotifyMprisError, get_spotify_playback, matched_genre_for_profile, select_spotify_profile, split_artists,
 )
 from audiolab.services import spotify_genres
-from audiolab.services.spotify_genres import GenreLookupError, lookup_spotify_genres
+from audiolab.services.spotify_genres import SpotifyWebApiError, lookup_spotify_genres
 from audiolab.integrations.equalizer_apo import (
     apply_profile_to_config, diagnose_profile, discover_apo_config, discover_apo_editor, export_config, get_apo_status,
     list_windows_playback_devices, remember_config_path, resolve_device_pattern,
@@ -112,7 +112,7 @@ class _SpotifyGenreWorker(QThread):
     def run(self):
         try:
             genres = lookup_spotify_genres(self.playback)
-        except GenreLookupError as error:
+        except SpotifyWebApiError as error:
             self.done.emit(self.key, [], str(error))
         except Exception as error:  # never let a worker crash the app
             self.done.emit(self.key, [], f"genre lookup failed: {error}")
@@ -704,12 +704,11 @@ class AudioLabWindow(QMainWindow):
         spotify_layout.addWidget(self.spotify_artists_edit)
         self.spotify_genres_edit = QLineEdit()
         self.spotify_genres_edit.setPlaceholderText(
-            "Genres for this profile (comma-separated, optional), e.g. rock, pop, r&b, hip hop")
+            "Genres for this profile (comma-separated, optional), e.g. rock, pop - needs Spotify Web API")
         self.spotify_genres_edit.setToolTip(
-            "While Spotify plays, the artist/track genres are looked up (iTunes Search, no account needed; "
-            "artist names from Spotify's MPRIS metadata, or from your own free Spotify developer app if "
-            "configured in a local file) and cached. A genre match wins over the plain Spotify tag; an artist "
-            "match wins over both.")
+            "Artist genres are looked up through the Spotify Web API using your own free developer app "
+            "(client_id/client_secret kept in a local file, never in the app or chat). A genre match wins "
+            "over the plain Spotify tag; an artist match wins over both.")
         self.spotify_genres_edit.textEdited.connect(self._spotify_genres_changed)
         spotify_layout.addWidget(self.spotify_genres_edit)
         self.spotify_web_status = QLabel("")
@@ -748,14 +747,12 @@ class AudioLabWindow(QMainWindow):
             problem = f" ({error})"
         if configured:
             label.setText(
-                f"Genre lookup: on - artist names from your Spotify developer app ({path}), genres from the "
-                "iTunes Search API (Spotify no longer returns genres to new apps). Looked up only while Spotify "
-                "plays and cached locally.")
+                f"Spotify Web API: configured ({path}) - genre-tagged profiles are active. "
+                "Genres are looked up only while Spotify plays, and cached locally.")
         else:
             label.setText(
-                "Genre lookup: on - artist/title from Spotify's MPRIS metadata, genres from the iTunes Search API "
-                f"(no account needed), cached locally. Optional: a Spotify developer app ({path}) adds exact "
-                "artist names for the playing track.")
+                "Spotify Web API: not set up - genre tags are ignored until you save your own free Spotify "
+                f"developer app's client_id and client_secret in {path} (plain artist tags still work).{problem}")
 
     def _spotify_tag_changed(self, checked):
         self.profile.spotify_profile = bool(checked)
@@ -2606,7 +2603,8 @@ class AudioLabWindow(QMainWindow):
             self._spotify_genre_checked_key = None
             self._spotify_genre_error = None
         if (playback is not None and playback.playing and track_key != self._spotify_genre_checked_key
-                and self._spotify_has_genre_tags()):
+                and playback.track_id and self._spotify_has_genre_tags()
+                and spotify_genres.web_api_configured()):
             if self._spotify_genre_pending_key != track_key:
                 self._spotify_genre_pending_key = track_key
                 self._spotify_genre_starting = True
