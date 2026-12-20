@@ -1,5 +1,22 @@
 ﻿# Changelog
 
+## Unreleased - Linux Phase 2 (native PipeWire engine)
+
+### Added
+- Native PipeWire EQ backend (`audiolab.integrations.pipewire`) for Linux: renders AudioLab profiles (graphic/parametric bands + preamp) as a standalone `libpipewire-module-filter-chain` config, publishes the "AudioLab Equalizer" sink and pins the engine output to the real device. No root daemon, no Equalizer APO, no EasyEffects dependency.
+- systemd user service (`audiolab-eq.service`) hosts the engine: enabled on Apply so EQ survives logout/login, `Restart=on-failure`, and a `poststart` hook that restores AudioLab's sink as default after login or a crash restart.
+- Linux UI path: **Apply to PipeWire**, Bypass/Restore through the engine, A/B test through the engine, auto-apply, game auto-switch using `/proc` process names, periodic status refresh, diagnostics/export, and a Troubleshooting engine box (open engine folder, re-apply current profile).
+- Backend selector: `AUDIOLAB_BACKEND=apo|pipewire` (default `pipewire` on Linux, `apo` elsewhere).
+- CLI: `python -m audiolab.integrations.pipewire {status,diagnose,render,apply,bypass,poststart}`.
+
+### Changed
+- Apply now waits for the engine output to be linked to the target sink before making AudioLab's sink default. If WirePlumber reroutes the output to another filter (for example EasyEffects with "Process all outputs"), Apply fails, rolls back, restores the previous default and explains the interception instead of creating a feedback loop.
+- Diagnostics report a running EasyEffects sink as a conflict.
+
+### Notes / limits
+- Validated on the Arctis Nova 7: measured tone response matches the analytic filter curve, profile change while playing, bypass/restore, and crash recovery (systemd restart restores the default sink and output link). Remaining: listening checks with game/Discord/Spotify/browser, USB replug, logout/login, then EasyEffects retirement.
+- Linux engine is stereo only; profile changes and A/B restart the engine (brief gap), stream targets are not moved automatically, and the output device is picked at Apply time.
+
 ## 0.8.1 - 2026-12-08 (bridge)
 
 Post-0.8.0 polish based on QA feedback.

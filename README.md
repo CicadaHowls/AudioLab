@@ -4,7 +4,7 @@ AudioLab is a Windows desktop equalizer for headphones (starting with SteelSerie
 
 **Current mode (v0.8.1 bridge):** system-wide EQ is applied through an **Equalizer APO** bridge (temporary). The long-term goal is a self-contained native Windows system-wide EQ with no Equalizer APO dependency.
 
-**Linux (Phase 2, in progress):** a native **PipeWire filter-chain backend** is wired into the Linux UI and runs as a systemd user service (`audiolab-eq.service`), with Apply/Bypass, diagnostics and game auto-switch; it is pending real-headset validation before EasyEffects is retired. See [`docs/linux-pipewire-backend.md`](docs/linux-pipewire-backend.md).
+**Linux (Phase 2, in progress):** a native **PipeWire filter-chain backend** is wired into the Linux UI and runs as a systemd user service (`audiolab-eq.service`), with Apply/Bypass, diagnostics, output-link verification (rolls back if another filter such as EasyEffects intercepts audio) and game auto-switch. The engine response was validated against theory on the Arctis Nova 7; the remaining steps before EasyEffects is retired are listening checks with game/Discord/Spotify/browser, USB replug and logout/login. See [`docs/linux-pipewire-backend.md`](docs/linux-pipewire-backend.md).
 
 ## What it does
 

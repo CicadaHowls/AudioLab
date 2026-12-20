@@ -494,6 +494,10 @@ def test_apply_and_bypass_with_systemd_service(monkeypatch):
     assert "Service Game" in unit
     saved = json.loads(pipewire.engine_state_path().read_text(encoding="utf-8"))
     assert saved["mode"] == "service" and saved["pid"] == 5150
+    log_text = pipewire.engine_log_path().read_text(encoding="utf-8")
+    assert "# AudioLab PipeWire engine started" in log_text
+    assert "# Profile: Service Game (systemd user service)" in log_text
+    assert f"journalctl --user -u {pipewire.ENGINE_UNIT_NAME}" in log_text
     assert state["active"] and state["enabled"]
     assert ("systemctl", "--user", "daemon-reload") in state["commands"]
     assert ("systemctl", "--user", "enable", pipewire.ENGINE_UNIT_NAME) in state["commands"]

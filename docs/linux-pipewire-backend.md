@@ -149,7 +149,10 @@ Apply notes:
   child process); expect a brief gap on AudioLab's virtual sink.
 - In service mode, `systemctl --user status audiolab-eq.service` and
   `journalctl --user -u audiolab-eq.service` are the first troubleshooting stops;
-  the engine log is at `pipewire/engine.log`.
+  the engine log is at `pipewire/engine.log` (refreshed with a profile header on
+  each Apply; pipewire's own warnings/errors are appended there, and a clean
+  start logs nothing). If the engine crashes, systemd restarts it
+  (`Restart=on-failure`) and `poststart` makes AudioLab's sink default again.
 
 ## Linux UI
 
@@ -236,6 +239,10 @@ For a flat profile while keeping the sink alive, pass
   0.51, a tone played into `audiolab.eq_input` and captured from the hardware
   sink monitor matched the analytic filter response: 1 kHz peak 0.0995
   (expected 0.0995) and 100 Hz peak 0.0944 (expected 0.0944).
+- Crash recovery on the live service: `kill -9` on the engine's MainPID made
+  systemd restart it (`NRestarts=1`); `poststart` set `audiolab.eq_input` back
+  as default, `audiolab.eq_output` re-linked to the Arctis, and Spotify followed
+  back to AudioLab's sink.
 - Known conflict found during validation: with EasyEffects running ("Process all
   outputs"), WirePlumber rewrote the engine output's target to
   `easyeffects_sink`, producing a feedback loop once AudioLab's sink became

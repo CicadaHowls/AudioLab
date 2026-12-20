@@ -905,8 +905,15 @@ def apply_profile(
     service_started_unit = False
     try:
         if use_service:
-            if not log_path.exists():
-                _atomic_write_text(log_path, "")
+            # The service appends pipewire's own stdout/stderr to this file
+            # (empty on a clean start); refresh the header so diagnostics never
+            # show a stale log from an earlier run or profile.
+            _atomic_write_text(
+                log_path,
+                f"# AudioLab PipeWire engine started {datetime.now().isoformat(timespec='seconds')}\n"
+                f"# Profile: {config.profile_name} (systemd user service)\n"
+                f"# Service log: journalctl --user -u {ENGINE_UNIT_NAME}\n",
+            )
             # Write the unit and provisional state before starting: the
             # service's ExecStartPost hook reads the state to restore the
             # default sink at login.
