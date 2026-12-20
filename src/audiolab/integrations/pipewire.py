@@ -909,18 +909,16 @@ def get_pipewire_status() -> dict[str, Any]:
     state = _load_state()
     unit_path = engine_unit_path()
     service_mode = state.get("mode") == "service" or unit_path.exists()
-    service_available = False
+    service_available = available and systemd_user_available()
     service_active = False
     service_enabled = False
     pid = state.get("pid")
-    if available and service_mode:
-        service_available = systemd_user_available()
-        if service_available:
-            info = _service_query()
-            service_active = bool(info["active"])
-            service_enabled = bool(info["enabled"])
-            if service_active and info.get("main_pid") is not None:
-                pid = info["main_pid"]
+    if service_mode and service_available:
+        info = _service_query()
+        service_active = bool(info["active"])
+        service_enabled = bool(info["enabled"])
+        if service_active and info.get("main_pid") is not None:
+            pid = info["main_pid"]
     running = bool(isinstance(pid, int) and pid > 0 and _is_our_engine(pid))
     result: dict[str, Any] = {
         "available": available,

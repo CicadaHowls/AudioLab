@@ -1,8 +1,9 @@
-"""Match saved game profiles to running Windows process names."""
+"""Match saved game profiles to running process names (Windows, and /proc on Linux)."""
 import ctypes
 import ntpath
 import os
 from ctypes import wintypes
+from pathlib import Path
 from audiolab.models.profile import EqualizerProfile
 
 
@@ -18,10 +19,38 @@ def normalize_process_names(values) -> set[str]:
             if (normalized := normalize_executable_name(value))}
 
 
+def _linux_process_names() -> set[str]:
+    """Read process names from /proc (comm and argv[0] basenames)."""
+    proc = Path("/proc")
+    if not proc.is_dir():
+        raise RuntimeError("Automatic game detection is not available on this platform")
+    names: set[str] = set()
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if comm:
+            names.add(normalize_executable_name(comm))
+        try:
+            argv = (entry / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        for part in argv[:2]:
+            if not part:
+                continue
+            base = os.path.basename(part.decode("utf-8", "replace"))
+            if base:
+                names.add(normalize_executable_name(base))
+    return names
+
+
 def running_process_names() -> set[str]:
-    """Read process image names using Windows Tool Help APIs, without a subprocess."""
+    """Read process image names (Windows Tool Help APIs, or /proc on Linux), without a subprocess."""
     if os.name != "nt":
-        raise RuntimeError("Automatic game detection is available on Windows only")
+        return _linux_process_names()
 
     class ProcessEntry32W(ctypes.Structure):
         _fields_ = [

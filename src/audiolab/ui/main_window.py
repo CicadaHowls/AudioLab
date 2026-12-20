@@ -42,6 +42,8 @@ from audiolab.services.measurement_history import (
     latest_for_endpoint,
     load_history,
 )
+from audiolab.services.audio_backend import uses_pipewire
+from audiolab.integrations import pipewire as pipewire_backend
 from audiolab.ui.response_graph import ResponseGraph
 
 
@@ -72,6 +74,11 @@ class AudioLabWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("AudioLab Equalizer")
         self._fit_to_screen()
+        # Windows drives Equalizer APO; Linux drives the native PipeWire
+        # filter-chain engine (systemd user service when available).
+        self._pipewire = uses_pipewire()
+        self._backend_name = "PipeWire" if self._pipewire else "Equalizer APO"
+        self._last_pipewire_status: dict | None = None
         self.store = ProfileStore()
         self.profiles = self.store.load()
         self.settings = load_app_settings()
@@ -113,7 +120,7 @@ class AudioLabWindow(QMainWindow):
         identity = QVBoxLayout()
         title = QLabel("AudioLab")
         title.setStyleSheet("font-size: 22px; font-weight: 700;")
-        subtitle = QLabel("System-wide EQ (Equalizer APO bridge)")
+        subtitle = QLabel("System-wide EQ (PipeWire)" if self._pipewire else "System-wide EQ (Equalizer APO bridge)")
         subtitle.setStyleSheet("color: #555;")
         identity.addWidget(title)
         identity.addWidget(subtitle)
@@ -152,15 +159,24 @@ class AudioLabWindow(QMainWindow):
         status_layout.addWidget(self.apo_status)
 
         status_actions = QHBoxLayout()
-        apply_apo = QPushButton("Apply to Equalizer APO")
-        apply_apo.setToolTip("Write the current profile to Equalizer APO now.")
+        apply_apo = QPushButton(f"Apply to {self._backend_name}")
+        apply_apo.setToolTip(
+            "Start the PipeWire EQ engine with the current profile now." if self._pipewire
+            else "Write the current profile to Equalizer APO now.")
         apply_apo.clicked.connect(self.apply_to_apo)
+        self.apply_btn = apply_apo
         self.bypass_btn = QPushButton("Bypass EQ")
-        self.bypass_btn.setToolTip("Apply a flat profile temporarily without deleting your saved profile. Click again to restore.")
+        self.bypass_btn.setToolTip(
+            "Stop the EQ engine and return audio straight to your device. Click again to restore your profile."
+            if self._pipewire
+            else "Apply a flat profile temporarily without deleting your saved profile. Click again to restore.")
         self.bypass_btn.clicked.connect(self._toggle_bypass)
         self.measure_btn = QPushButton("Measure APO effect")
         self.measure_btn.setToolTip("Play a test tone and measure whether Equalizer APO changes it. Shows PASS/FAIL.")
         self.measure_btn.clicked.connect(self._measure_apo_effect)
+        if self._pipewire:
+            # Loopback verification is Windows/APO-only for now; use Bypass/Restore to compare by ear.
+            self.measure_btn.setVisible(False)
         troubleshoot = QPushButton("Troubleshooting...")
         troubleshoot.setToolTip("Open device targeting, diagnostics, logs, and config tools.")
         troubleshoot.clicked.connect(lambda: self.stack.setCurrentIndex(3))
@@ -174,11 +190,15 @@ class AudioLabWindow(QMainWindow):
         options = QGroupBox("Options")
         options_row = QHBoxLayout(options)
         self.auto_apply_apo = QCheckBox("Auto-apply changes")
-        self.auto_apply_apo.setToolTip("After changes, automatically write AudioLab's managed include/config for Equalizer APO (debounced).")
+        self.auto_apply_apo.setToolTip(
+            "After changes, automatically re-apply the profile to the PipeWire EQ engine (debounced)." if self._pipewire
+            else "After changes, automatically write AudioLab's managed include/config for Equalizer APO (debounced).")
         self.auto_apply_apo.setChecked(bool(self.settings.get("auto_apply_apo", False)))
         self.auto_apply_apo.toggled.connect(self._auto_apply_apo_changed)
         self.auto_game_switch = QCheckBox("Auto-switch game EQ")
-        self.auto_game_switch.setToolTip("Match saved profiles to running game executable names and apply them through Equalizer APO.")
+        self.auto_game_switch.setToolTip(
+            "Match saved profiles to running game executable names and apply them through the PipeWire EQ engine." if self._pipewire
+            else "Match saved profiles to running game executable names and apply them through Equalizer APO.")
         self.auto_game_switch.setChecked(bool(self.settings.get("auto_switch_game_profiles", False)))
         self.auto_game_switch.toggled.connect(self._auto_game_switch_changed)
         self.start_with_windows = QCheckBox("Start with Windows")
@@ -191,6 +211,11 @@ class AudioLabWindow(QMainWindow):
         self.native_bridge.toggled.connect(self._native_bridge_changed)
         for w in (self.auto_apply_apo, self.auto_game_switch, self.start_with_windows, self.native_bridge):
             options_row.addWidget(w)
+        if self._pipewire:
+            # Windows-only options: the engine itself autostarts as a systemd
+            # user service, and the native-engine JSON contract is for Windows.
+            self.start_with_windows.setVisible(False)
+            self.native_bridge.setVisible(False)
         options_row.addStretch(1)
         layout.addWidget(options)
 
@@ -219,6 +244,8 @@ class AudioLabWindow(QMainWindow):
         import_profile.clicked.connect(self.import_profile_json)
         export = QPushButton("Export APO config...")
         export.clicked.connect(self.export_apo)
+        if self._pipewire:
+            export.setVisible(False)
         export_native = QPushButton("Export native config")
         export_native.clicked.connect(self.export_native_config)
         about = QPushButton("About")
@@ -381,48 +408,60 @@ class AudioLabWindow(QMainWindow):
         layout = QVBoxLayout(page)
         layout.addWidget(QLabel(
             "Use these tools when AudioLab looks connected but you cannot hear a difference, "
-            "or when Windows is using a different output device."))
+            + ("or when PipeWire is sending audio to a different output device." if self._pipewire
+               else "or when Windows is using a different output device.")))
 
-        target_box = QGroupBox("Output device targeting")
-        target_layout = QVBoxLayout(target_box)
-        target_layout.addWidget(QLabel(
-            "AudioLab writes its EQ for a specific APO device pattern. Pick the actual Windows output "
-            "you listen to. Leave blank only when you intentionally want the headset default pattern."))
-        target_row = QHBoxLayout()
-        target_row.addWidget(QLabel("APO target device pattern"))
-        self.apo_target_pattern = QLineEdit()
-        self.apo_target_pattern.setPlaceholderText("Blank = headset default. Pick the actual output device for best accuracy.")
-        self.apo_target_pattern.setText(getattr(self.profile, "apo_device_pattern", ""))
-        self.apo_target_pattern.editingFinished.connect(self._apo_target_pattern_changed)
-        target_row.addWidget(self.apo_target_pattern, 2)
-        target_layout.addLayout(target_row)
-        pick_row = QHBoxLayout()
-        self.apo_device_pick = QComboBox()
-        self.apo_device_pick.setMinimumWidth(260)
-        self.apo_device_pick.currentIndexChanged.connect(self._apo_device_pick_changed)
-        refresh_devices = QPushButton("Refresh devices")
-        refresh_devices.clicked.connect(self._refresh_apo_devices)
-        sound_settings = QPushButton("Windows sound settings")
-        sound_settings.setToolTip("Open Windows Sound settings to choose the device you actually listen on.")
-        sound_settings.clicked.connect(self._open_sound_settings)
-        pick_row.addWidget(self.apo_device_pick, 2)
-        pick_row.addWidget(refresh_devices)
-        pick_row.addWidget(sound_settings)
-        target_layout.addLayout(pick_row)
-        layout.addWidget(target_box)
+        if self._pipewire:
+            # APO device patterns do not exist on Linux; show the PipeWire
+            # engine files instead (and never create the APO-only widgets).
+            layout.addWidget(self._pipewire_engine_box())
+        else:
+            target_box = QGroupBox("Output device targeting")
+            target_layout = QVBoxLayout(target_box)
+            target_layout.addWidget(QLabel(
+                "AudioLab writes its EQ for a specific APO device pattern. Pick the actual Windows output "
+                "you listen to. Leave blank only when you intentionally want the headset default pattern."))
+            target_row = QHBoxLayout()
+            target_row.addWidget(QLabel("APO target device pattern"))
+            self.apo_target_pattern = QLineEdit()
+            self.apo_target_pattern.setPlaceholderText("Blank = headset default. Pick the actual output device for best accuracy.")
+            self.apo_target_pattern.setText(getattr(self.profile, "apo_device_pattern", ""))
+            self.apo_target_pattern.editingFinished.connect(self._apo_target_pattern_changed)
+            target_row.addWidget(self.apo_target_pattern, 2)
+            target_layout.addLayout(target_row)
+            pick_row = QHBoxLayout()
+            self.apo_device_pick = QComboBox()
+            self.apo_device_pick.setMinimumWidth(260)
+            self.apo_device_pick.currentIndexChanged.connect(self._apo_device_pick_changed)
+            refresh_devices = QPushButton("Refresh devices")
+            refresh_devices.clicked.connect(self._refresh_apo_devices)
+            sound_settings = QPushButton("Windows sound settings")
+            sound_settings.setToolTip("Open Windows Sound settings to choose the device you actually listen on.")
+            sound_settings.clicked.connect(self._open_sound_settings)
+            pick_row.addWidget(self.apo_device_pick, 2)
+            pick_row.addWidget(refresh_devices)
+            pick_row.addWidget(sound_settings)
+            target_layout.addLayout(pick_row)
+            layout.addWidget(target_box)
 
         verify_box = QGroupBox("Verify / diagnostics")
         verify_layout = QVBoxLayout(verify_box)
         verify_actions = QHBoxLayout()
-        for text, tip, handler in (
+        verify_items = [
             ("Check audio is affected", "Run connection/config checks for the current profile.", self._show_diagnostics),
-            ("A/B test sound (obvious)", "Temporarily apply a very obvious EQ and play a tone. Auto-restores.", self._toggle_ab_test),
-            ("Measure APO effect", "Play a 1 kHz tone and capture loopback to measure PASS/FAIL.", self._measure_apo_effect),
-            ("Measurement history", "Show saved measurement results for this PC.", self._show_measurement_history),
+            ("A/B test sound (obvious)", "Temporarily apply a very obvious EQ, then click again to restore.", self._toggle_ab_test),
+        ]
+        if not self._pipewire:
+            verify_items += [
+                ("Measure APO effect", "Play a 1 kHz tone and capture loopback to measure PASS/FAIL.", self._measure_apo_effect),
+                ("Measurement history", "Show saved measurement results for this PC.", self._show_measurement_history),
+            ]
+        verify_items += [
             ("Copy diagnostics", "Copy detailed diagnostics to the clipboard.", self._copy_diagnostics),
             ("Export diagnostics report...", "Save diagnostics + status + recent measurements as a JSON report.", self._export_diagnostics_report),
-            ("Refresh status", "Refresh Equalizer APO status and device information.", lambda: self._refresh_apo_status()),
-        ):
+            ("Refresh status", f"Refresh {self._backend_name} status and device information.", lambda: self._refresh_apo_status()),
+        ]
+        for text, tip, handler in verify_items:
             button = QPushButton(text)
             button.setToolTip(tip)
             button.clicked.connect(handler)
@@ -434,7 +473,7 @@ class AudioLabWindow(QMainWindow):
             if text == "Measurement history":
                 self.history_btn = button
         verify_actions.addStretch(1)
-        if hasattr(self, '_measure_buttons'):
+        if hasattr(self, '_measure_buttons') and hasattr(self, "measure_btn_trouble"):
             self._measure_buttons.append(self.measure_btn_trouble)
         verify_layout.addLayout(verify_actions)
         self.ab_test_label = QLabel("")
@@ -443,16 +482,17 @@ class AudioLabWindow(QMainWindow):
         verify_layout.addWidget(self.ab_test_label)
         layout.addWidget(verify_box)
 
-        config_box = QGroupBox("Equalizer APO files")
-        config_layout = QHBoxLayout(config_box)
-        open_config = QPushButton("Open APO config")
-        open_config.clicked.connect(self._open_apo_config)
-        open_editor = QPushButton("Open APO Editor")
-        open_editor.clicked.connect(self._open_apo_editor)
-        config_layout.addWidget(open_config)
-        config_layout.addWidget(open_editor)
-        config_layout.addStretch(1)
-        layout.addWidget(config_box)
+        if not self._pipewire:
+            config_box = QGroupBox("Equalizer APO files")
+            config_layout = QHBoxLayout(config_box)
+            open_config = QPushButton("Open APO config")
+            open_config.clicked.connect(self._open_apo_config)
+            open_editor = QPushButton("Open APO Editor")
+            open_editor.clicked.connect(self._open_apo_editor)
+            config_layout.addWidget(open_config)
+            config_layout.addWidget(open_editor)
+            config_layout.addStretch(1)
+            layout.addWidget(config_box)
 
         details_box = QGroupBox("Status details")
         details_layout = QVBoxLayout(details_box)
@@ -469,6 +509,38 @@ class AudioLabWindow(QMainWindow):
         layout.addStretch(1)
         return page
 
+    def _pipewire_engine_box(self) -> QGroupBox:
+        box = QGroupBox("AudioLab PipeWire engine")
+        box_layout = QVBoxLayout(box)
+        info = QLabel(
+            "AudioLab runs its EQ as a PipeWire filter-chain engine inside a systemd user service "
+            f"({pipewire_backend.ENGINE_UNIT_NAME}). Applying a profile makes 'AudioLab Equalizer' "
+            f"({pipewire_backend.ENGINE_INPUT_NODE}) the default output; Bypass EQ stops the engine, "
+            "disables the service, and returns audio straight to your device.")
+        info.setWordWrap(True)
+        box_layout.addWidget(info)
+        self.pw_paths_label = QLabel("")
+        self.pw_paths_label.setWordWrap(True)
+        self.pw_paths_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        box_layout.addWidget(self.pw_paths_label)
+        row = QHBoxLayout()
+        open_folder = QPushButton("Open engine folder")
+        open_folder.setToolTip("Open the folder with the generated filter-chain config, state and engine log.")
+        open_folder.clicked.connect(self._open_engine_folder)
+        reapply = QPushButton("Re-apply current profile")
+        reapply.clicked.connect(self.apply_to_apo)
+        row.addWidget(open_folder)
+        row.addWidget(reapply)
+        row.addStretch(1)
+        box_layout.addLayout(row)
+        return box
+
+    def _open_engine_folder(self):
+        folder = pipewire_backend.engine_config_path().parent
+        folder.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+        self._refresh_pipewire_status(f"Opened engine folder: {folder}")
+
     def _setup_tray(self):
         self.tray = None
         icon_path = self._app_icon_path()
@@ -482,11 +554,11 @@ class AudioLabWindow(QMainWindow):
         menu = QMenu(self)
         show_action = QAction("Show AudioLab", self)
         show_action.triggered.connect(self._show_from_tray)
-        apply_action = QAction("Apply to Equalizer APO", self)
+        apply_action = QAction(f"Apply to {self._backend_name}", self)
         apply_action.triggered.connect(self.apply_to_apo)
         self.tray_bypass_action = QAction("Bypass / Restore EQ", self)
         self.tray_bypass_action.triggered.connect(self._toggle_bypass)
-        refresh_action = QAction("Refresh APO status", self)
+        refresh_action = QAction(f"Refresh {self._backend_name} status", self)
         refresh_action.triggered.connect(lambda: self._refresh_apo_status())
         copy_diag_action = QAction("Copy diagnostics", self)
         copy_diag_action.triggered.connect(self._copy_diagnostics)
@@ -510,10 +582,11 @@ class AudioLabWindow(QMainWindow):
         menu.addAction(refresh_action)
         menu.addAction(copy_diag_action)
         menu.addAction(export_diag_action)
-        menu.addSeparator()
-        menu.addAction(open_sound_action)
-        menu.addAction(open_config_action)
-        menu.addAction(open_editor_action)
+        if not self._pipewire:
+            menu.addSeparator()
+            menu.addAction(open_sound_action)
+            menu.addAction(open_config_action)
+            menu.addAction(open_editor_action)
         menu.addSeparator()
         menu.addAction(quit_action)
         self.tray.setContextMenu(menu)
@@ -625,6 +698,21 @@ class AudioLabWindow(QMainWindow):
         super().closeEvent(event)
 
     def _show_about(self):
+        if self._pipewire:
+            status = pipewire_backend.get_pipewire_status()
+            QMessageBox.information(
+                self,
+                "About AudioLab",
+                f"AudioLab {__version__}\n\n"
+                f"Backend: PipeWire filter-chain engine ({'running' if status.get('running') else 'stopped'})\n"
+                f"Mode: {'systemd user service' if status.get('mode') == 'service' else 'child process'}\n"
+                f"EQ sink: {pipewire_backend.ENGINE_INPUT_NODE} (\"AudioLab Equalizer\")\n"
+                f"Config: {status.get('config_path')}\n\n"
+                "The engine runs system-wide without root: apps play into AudioLab Equalizer, the engine "
+                "applies your EQ and sends the result to your output device.\n\n"
+                "Use Bypass EQ / Restore EQ to compare with and without processing."
+            )
+            return
         status = get_apo_status()
         cfg = status.get("config_path") or "not found"
         managed = status.get("managed_file_path") or "n/a"
@@ -639,7 +727,68 @@ class AudioLabWindow(QMainWindow):
             "captures the target endpoint's loopback, and compares quiet vs. loud EQ."
         )
 
+    def _pipewire_diagnostics_text(self) -> tuple[str, bool]:
+        diag = pipewire_backend.diagnose_pipewire()
+        status = diag["status"]
+        version_text = " ".join(str(diag.get("pipewire_version") or "version unknown").split())
+        lines = [
+            f"Version: {__version__}",
+            f"Backend: PipeWire ({version_text})",
+            f"Profile: {self.profile.name} ({self.profile.device_id})",
+            f"Engine: {'running' if status.get('running') else 'stopped'} | mode: {status.get('mode')} | pid: {status.get('pid')}",
+            f"User service: available={status.get('service_available')} active={status.get('service_active')} enabled={status.get('service_enabled')}",
+            f"Default output: {status.get('default_sink') or 'unknown'}",
+            f"Engine output target: {status.get('target_sink') or 'n/a'}",
+            f"AudioLab sink is default: {status.get('is_default_sink')}",
+            f"Config: {status.get('config_path')}",
+            f"Log: {status.get('log_path')}",
+            f"Unit: {status.get('unit_path')}",
+        ]
+        if status.get("error"):
+            lines.append(f"Error: {status['error']}")
+        lines.append("")
+        for name, path in diag["tools"].items():
+            lines.append(f"[{'OK' if path else 'MISSING'}] {name}: {path or 'not found'}")
+        ok = bool(diag["ok"] and status.get("available"))
+        lines.append("")
+        if not status.get("available"):
+            lines.append("[CHECK] PipeWire backend unavailable (pipewire/pw-dump/wpctl missing or PipeWire is not running).")
+        elif status.get("running"):
+            if status.get("is_default_sink"):
+                lines.append("[OK] Engine is running and AudioLab Equalizer is the default output.")
+            else:
+                ok = False
+                lines.append("[CHECK] Engine is running but AudioLab Equalizer is NOT the default output.")
+                lines.append("        Pick 'AudioLab Equalizer' in your system audio settings, or click Apply to PipeWire.")
+            if status.get("mode") == "service" and not status.get("service_enabled"):
+                ok = False
+                lines.append("[CHECK] The systemd user service is not enabled; EQ will not restart at login.")
+                lines.append("        Click Apply to PipeWire to re-enable it.")
+        else:
+            ok = False
+            lines.append("[CHECK] EQ engine is not running (bypassed or never applied).")
+            lines.append("        Click Apply to PipeWire to start it. Bypass stops the engine and returns audio straight to your device.")
+            log_path = Path(status.get("log_path") or "")
+            if log_path.is_file():
+                try:
+                    tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-8:]
+                except OSError:
+                    tail = []
+                if tail:
+                    lines.append("")
+                    lines.append("Recent engine log:")
+                    lines.extend(f"    {line}" for line in tail)
+        lines.append("")
+        lines.append("How to verify audio is affected:")
+        lines.append("1. Click Apply to PipeWire; 'AudioLab Equalizer' (audiolab.eq_input) becomes the default output.")
+        lines.append("2. Move apps that are pinned to another sink (e.g. an old Easy Effects sink) to AudioLab Equalizer.")
+        lines.append("3. Use Bypass EQ / Restore EQ to compare with and without the EQ.")
+        lines.append("4. If the engine failed, the log path above is in the output and audio stays on your normal device.")
+        return "\n".join(lines), ok
+
     def _diagnostics_text(self) -> str:
+        if self._pipewire:
+            return self._pipewire_diagnostics_text()
         diag = diagnose_profile(self.profile)
         peak = max([0.0] + [float(v) for v in self.profile.graphic_gains]
                    + [float(b.gain_db) for b in self.profile.parametric_bands if b.enabled])
@@ -689,12 +838,18 @@ class AudioLabWindow(QMainWindow):
 
     def _export_diagnostics_report(self):
         text, ok = self._diagnostics_text()
-        status = {k: (str(v) if isinstance(v, Path) else v) for k, v in get_apo_status().items()}
+        if self._pipewire:
+            raw_status = pipewire_backend.get_pipewire_status()
+            status_key = "pipewire_status"
+        else:
+            raw_status = get_apo_status()
+            status_key = "apo_status"
+        status = {k: (str(v) if isinstance(v, Path) else v) for k, v in raw_status.items()}
         report = {
             "version": __version__,
             "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "profile": self.profile.to_dict(),
-            "apo_status": status,
+            status_key: status,
             "settings": self.settings,
             "active_game_profile": self._active_game_profile.name if self._active_game_profile else None,
             "diagnostics_ok": ok,
@@ -712,6 +867,12 @@ class AudioLabWindow(QMainWindow):
         self._set_status_indicator("ready" if ok else "warn", f"Diagnostics report exported: {path}")
 
     def _toggle_ab_test(self):
+        if self._pipewire:
+            if self._ab_test_active:
+                self._stop_pipewire_ab_test()
+            else:
+                self._start_pipewire_ab_test()
+            return
         if self._ab_test_active:
             self._stop_ab_test()
             return
@@ -719,10 +880,66 @@ class AudioLabWindow(QMainWindow):
 
     def _toggle_live_ab_test(self):
         """Start/stop live A/B using the user's own music (no test tone)."""
+        if self._pipewire:
+            if self._ab_test_active:
+                self._stop_pipewire_ab_test()
+            else:
+                self._start_pipewire_ab_test()
+            return
         if self._ab_test_active:
             self._stop_ab_test()
             return
         self._start_ab_test(mode="live")
+
+    def _start_pipewire_ab_test(self):
+        """Linux A/B: keep an obvious test profile applied until clicked again.
+
+        The PipeWire engine is a filter-chain process, so switching profiles
+        means restarting it; we therefore apply one obvious boost and let the
+        user compare by ear, then restore the saved profile on the next click.
+        """
+        self._ab_test_restore_profile = deepcopy(self.profile)
+        self._ab_test_mode = "tone"
+        self._ab_test_state = "obvious"
+        self._ab_test_ticks = 0
+        candidate = self._ab_test_profile(True)
+        if not self._apply_pipewire(announce=False, profile=candidate):
+            self._ab_test_restore_profile = None
+            if hasattr(self, "ab_test_label"):
+                self.ab_test_label.setText("A/B test could not start: the PipeWire engine failed to apply the test profile.")
+            return
+        self._ab_test_active = True
+        if hasattr(self, "ab_test_btn"):
+            self.ab_test_btn.setText("Stop A/B test (restore)")
+        if hasattr(self, "live_ab_btn"):
+            self.live_ab_btn.setText("Stop A/B test (restore)")
+        if hasattr(self, "ab_test_label"):
+            self.ab_test_label.setText(
+                "A/B TEST ACTIVE: an obvious boost (+12 dB @ 1 kHz) is applied through PipeWire. "
+                "Listen for a clear change, then click Stop to restore your profile.")
+
+    def _stop_pipewire_ab_test(self):
+        self._ab_test_timer.stop()
+        if hasattr(self, "ab_test_btn"):
+            self.ab_test_btn.setText("A/B test sound (obvious)")
+        if hasattr(self, "live_ab_btn"):
+            self.live_ab_btn.setText("Live A/B (your music)")
+        if hasattr(self, "ab_test_label"):
+            self.ab_test_label.setText("")
+        self.player.stop()
+        restore = self._ab_test_restore_profile
+        self._ab_test_active = False
+        self._ab_test_state = "normal"
+        if restore is None:
+            return
+        if self._apply_pipewire(announce=False, profile=restore):
+            self._ab_test_restore_profile = None
+            self._refresh_pipewire_status("A/B test ended; profile restored")
+        else:
+            # Keep the restore profile so the user can retry with Apply.
+            if hasattr(self, "ab_test_label"):
+                self.ab_test_label.setText("A/B test ended but restoring your profile failed. Click 'Apply to PipeWire' to recover.")
+            self._refresh_pipewire_status("A/B test restore failed")
 
     def _start_ab_test(self, mode: str | None = None):
         config = discover_apo_config()
@@ -937,7 +1154,50 @@ class AudioLabWindow(QMainWindow):
             self._measure_dialog.close()
             self._measure_dialog = None
 
+    def _toggle_pipewire_bypass(self):
+        """Linux bypass: stop the engine and return audio to the normal device."""
+        if self._bypass_restore_profile is None:
+            self._bypass_restore_profile = deepcopy(self.profile)
+            try:
+                result = pipewire_backend.bypass_engine()
+            except Exception as error:  # keep the UI usable even if PipeWire misbehaves
+                result = {"ok": False, "error": str(error)}
+            flat = EqualizerProfile(
+                name=f"{self.profile.name} (bypass)",
+                device_id=self.profile.device_id,
+                graphic_gains=[0.0] * len(GRAPHIC_FREQUENCIES),
+                parametric_bands=[],
+                preamp_db=0.0,
+                source="bypass",
+                notes="Temporary bypass: the PipeWire EQ engine is stopped.",
+                apo_device_pattern=getattr(self.profile, "apo_device_pattern", ""),
+            )
+            self._load_profile_into_ui(flat, status="EQ bypassed (engine stopped)")
+            self.bypass_btn.setText("Restore EQ")
+            restored_to = (result or {}).get("restored_default_sink")
+            detail = f" Audio returned to '{restored_to}'." if restored_to else ""
+            if result and result.get("ok"):
+                self._refresh_pipewire_status("EQ bypassed - engine stopped")
+                self._set_status_indicator(
+                    "warn", f"EQ bypass is active.{detail} Click Restore EQ to return to your profile.")
+            else:
+                self._set_status_indicator(
+                    "error", f"Bypass reported a problem: {(result or {}).get('error', 'unknown error')}")
+            return
+
+        restored = self._bypass_restore_profile
+        if self._apply_pipewire(announce=True, profile=restored):
+            self._bypass_restore_profile = None
+            self.bypass_btn.setText("Bypass EQ")
+            self._load_profile_into_ui(restored, status=f"Restored profile: {restored.name}")
+        else:
+            # Stay in "Restore EQ" state so the click can be retried.
+            self.bypass_btn.setText("Restore EQ")
+
     def _toggle_bypass(self):
+        if self._pipewire:
+            self._toggle_pipewire_bypass()
+            return
         if self._bypass_restore_profile is None:
             self._bypass_restore_profile = deepcopy(self.profile)
             flat = EqualizerProfile(
@@ -1012,6 +1272,8 @@ class AudioLabWindow(QMainWindow):
 
     def _check_stale_measurement(self):
         """Offer to restore a profile left behind by an interrupted measurement."""
+        if self._pipewire:
+            return  # APO loopback measurements do not exist on the PipeWire backend
         if self._ab_test_active or (self._measure_worker is not None and self._measure_worker.isRunning()):
             return
         config = discover_apo_config()
@@ -1060,10 +1322,15 @@ class AudioLabWindow(QMainWindow):
         self._refresh_apo_status(f"Restored leftover measurement profile to {target.name}")
 
     def _open_sound_settings(self):
+        if self._pipewire:
+            return  # Windows-only button; PipeWire output is chosen in system audio settings
         QDesktopServices.openUrl(QUrl("ms-settings:sound"))
         self._refresh_apo_status("Choose your headset as the Windows output device, then click Measure APO effect.")
 
     def _open_apo_config(self):
+        if self._pipewire:
+            self._open_engine_folder()
+            return
         status = get_apo_status()
         config = status["config_path"]
         if config and config.exists():
@@ -1077,6 +1344,8 @@ class AudioLabWindow(QMainWindow):
         self._refresh_apo_status("APO config not found")
 
     def _open_apo_editor(self):
+        if self._pipewire:
+            return  # Equalizer APO Editor is Windows-only
         editor = discover_apo_editor()
         if editor and editor.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(editor)))
@@ -1090,7 +1359,7 @@ class AudioLabWindow(QMainWindow):
         self._refresh_apo_status("APO Editor/Configurator not found")
 
     def _refresh_apo_devices(self):
-        if not hasattr(self, "apo_device_pick"):
+        if self._pipewire or not hasattr(self, "apo_device_pick"):
             return
         self.apo_device_pick.blockSignals(True)
         self.apo_device_pick.clear()
@@ -1124,7 +1393,82 @@ class AudioLabWindow(QMainWindow):
         self._refresh_apo_status(reason)
         self._schedule_auto_apply(reason)
 
+    def _refresh_pipewire_status(self, message: str | None = None):
+        try:
+            status = pipewire_backend.get_pipewire_status()
+        except Exception as error:  # never let a status refresh crash the UI
+            status = {"available": False, "running": False, "error": str(error)}
+        self._last_pipewire_status = status
+        level = "warn"
+        if not status.get("available"):
+            detail = f" | {status['error']}" if status.get("error") else " (pipewire/pw-dump/wpctl not found)"
+            text = f"PipeWire: backend unavailable{detail}"
+            level = "error"
+        elif status.get("running"):
+            mode = "user service" if status.get("mode") == "service" else "child process"
+            text = f"PipeWire EQ: running ({mode})"
+            if status.get("profile"):
+                text += f" | profile: {status['profile']}"
+            text += f" | output: {status.get('target_sink') or 'default device'}"
+            if status.get("is_default_sink"):
+                level = "ready"
+                text += " | AudioLab sink is the default output"
+            else:
+                text += (f" | default output is '{status.get('default_sink') or 'unknown'}' - "
+                         "select 'AudioLab Equalizer' as your output to hear the EQ")
+            if status.get("mode") == "service" and not status.get("service_enabled"):
+                text += " | warning: service not enabled (won't start at login)"
+                if level == "ready":
+                    level = "warn"
+        elif status.get("service_active"):
+            text = "PipeWire EQ: service is active but the engine process was not recognised"
+        else:
+            text = "PipeWire EQ: bypassed (no EQ processing) - click Apply to enable"
+            level = "warn"
+        if message:
+            text = f"{message} | {text}"
+            lower = message.lower()
+            if any(word in lower for word in ("fail", "error", "problem")):
+                level = "error"
+        self._set_status_indicator(level, text)
+        if hasattr(self, "pw_paths_label"):
+            lines = [f"Config: {status.get('config_path')}", f"Log: {status.get('log_path')}"]
+            if status.get("unit_path"):
+                lines.append(f"Service unit: {status.get('unit_path')}")
+            if status.get("pid"):
+                lines.append(f"Engine PID: {status.get('pid')}")
+            self.pw_paths_label.setText("\n".join(lines))
+
+    def _apply_pipewire(self, *, announce: bool = True, profile=None) -> bool:
+        """Apply a profile through the native PipeWire engine; never raises."""
+        target = profile or self.profile
+        try:
+            status = pipewire_backend.apply_profile(target)
+        except Exception as error:
+            self._refresh_pipewire_status()
+            self._set_status_indicator("error", f"PipeWire apply failed: {error}")
+            if announce:
+                QMessageBox.critical(
+                    self, "Could not apply profile",
+                    f"AudioLab could not start the PipeWire EQ engine:\n\n{error}\n\n"
+                    "Audio stays on (or is returned to) your previous output device.")
+            return False
+        self._refresh_pipewire_status(f"Applied {target.name}")
+        if announce:
+            mode = "systemd user service" if status.get("mode") == "service" else "child process"
+            QMessageBox.information(
+                self, "Profile applied",
+                f"'{target.name}' is applied through the PipeWire engine ({mode}).\n\n"
+                f"Output device: {status.get('target_sink') or 'default device'}\n"
+                f"EQ sink: AudioLab Equalizer ({pipewire_backend.ENGINE_INPUT_NODE})\n\n"
+                "Apps that are pinned to another sink (for example an old Easy Effects sink) "
+                "will not go through the EQ until you move them to AudioLab Equalizer.")
+        return True
+
     def _refresh_apo_status(self, message: str | None = None):
+        if self._pipewire:
+            self._refresh_pipewire_status(message)
+            return
         status = get_apo_status()
         config = status["config_path"]
         level = "warn"
@@ -1229,6 +1573,12 @@ class AudioLabWindow(QMainWindow):
             self.apo_apply_timer.start()
 
     def _apply_pending_auto_apo(self):
+        if self._pipewire:
+            if self._bypass_restore_profile is not None or self._ab_test_active:
+                self._refresh_pipewire_status("Auto-apply paused while bypass or A/B test is active")
+                return
+            self._apply_pipewire(announce=False)
+            return
         config = discover_apo_config()
         if config is None:
             self._refresh_apo_status("Auto-apply waiting: APO config not found")
@@ -1269,7 +1619,7 @@ class AudioLabWindow(QMainWindow):
         if enabled:
             answer = QMessageBox.question(
                 self, "Enable automatic game EQ?",
-                "AudioLab will detect saved game executables and update Equalizer APO "
+                f"AudioLab will detect saved game executables and update {self._backend_name} "
                 "for the selected headset when one is running, then restore the previous "
                 "profile when it closes. Continue?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
@@ -1353,6 +1703,13 @@ class AudioLabWindow(QMainWindow):
             self.apo_target_pattern.setText(getattr(self.profile, "apo_device_pattern", ""))
             self._refresh_apo_devices()
         if not apply_to_apo:
+            self._refresh_game_profiles_status(active=self._active_game_profile)
+            return
+        if self._pipewire:
+            if self._apply_pipewire(announce=False, profile=profile):
+                self.game_status.setText(f"Active game profile: {profile.name}")
+            else:
+                self.game_status.setText(f"Could not apply {profile.name} through PipeWire")
             self._refresh_game_profiles_status(active=self._active_game_profile)
             return
         config = discover_apo_config()
@@ -2033,6 +2390,9 @@ class AudioLabWindow(QMainWindow):
             QMessageBox.information(self, "Native config exported", f"Wrote {path}")
 
     def apply_to_apo(self):
+        if self._pipewire:
+            self._apply_pipewire(announce=True)
+            return
         config_path = discover_apo_config()
         if config_path is None:
             selected, _ = QFileDialog.getOpenFileName(
