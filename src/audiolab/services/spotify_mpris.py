@@ -32,7 +32,6 @@ class SpotifyPlayback:
     status: str = "Stopped"
     artists: tuple[str, ...] = ()
     title: str = ""
-    track_id: str = ""
 
     @property
     def playing(self) -> bool:
@@ -93,37 +92,6 @@ def parse_metadata(payload: object) -> tuple[tuple[str, ...], str]:
     return artists, title
 
 
-def parse_track_id(payload: object) -> str:
-    """Extract Spotify's track id from MPRIS ``mpris:trackid`` or ``xesam:url``.
-
-    Spotify reports ``mpris:trackid`` as ``/com/spotify/track/<id>`` and
-    ``xesam:url`` as ``https://open.spotify.com/track/<id>``; the id is what
-    the Web API needs for the optional genre lookup.
-    """
-    if not isinstance(payload, dict):
-        return ""
-    data = payload.get("data")
-    if not isinstance(data, dict):
-        return ""
-    for key in ("mpris:trackid", "xesam:url"):
-        entry = data.get(key)
-        value = entry.get("data") if isinstance(entry, dict) else entry
-        if not isinstance(value, str):
-            continue
-        text = value.strip()
-        marker = "/track/"
-        if "spotify:track:" in text:
-            candidate = text.rsplit("spotify:track:", 1)[-1]
-        elif marker in text:
-            candidate = text.split(marker, 1)[-1]
-        else:
-            continue
-        candidate = candidate.split("?", 1)[0].split("#", 1)[0].split("/", 1)[0].strip()
-        if candidate and candidate.replace("-", "").replace("_", "").isalnum():
-            return candidate
-    return ""
-
-
 def _looks_like_missing_player(message: str) -> bool:
     lower = message.casefold()
     return any(marker in lower for marker in (
@@ -146,7 +114,6 @@ def get_spotify_playback(timeout: float = 2.0) -> SpotifyPlayback | None:
     status = parse_playback_status(status_payload)
     artists: tuple[str, ...] = ()
     title = ""
-    track_id = ""
     if status == "Playing":
         try:
             metadata = _busctl_json(
@@ -156,8 +123,7 @@ def get_spotify_playback(timeout: float = 2.0) -> SpotifyPlayback | None:
         except SpotifyMprisError:
             metadata = None
         artists, title = parse_metadata(metadata)
-        track_id = parse_track_id(metadata)
-    return SpotifyPlayback(status=status, artists=artists, title=title, track_id=track_id)
+    return SpotifyPlayback(status=status, artists=artists, title=title)
 
 
 def normalize_artist(value: str) -> str:
@@ -181,62 +147,12 @@ def _matches_artist(profile, playback: SpotifyPlayback) -> bool:
     return any(name in current for name in wanted)
 
 
-def profile_spotify_genres(profile) -> list[str]:
-    raw = getattr(profile, "spotify_genres", None) or []
-    if isinstance(raw, str):
-        raw = raw.split(",")
-    return [normalize_artist(item) for item in raw if normalize_artist(item)]
-
-
-def normalize_genre(value: str) -> str:
-    """Lowercase and replace punctuation with spaces so "Hip-Hop" and "hip hop" compare equal."""
-    cleaned = "".join(ch if ch.isalnum() else " " for ch in str(value).casefold())
-    return " ".join(cleaned.split())
-
-
-def split_terms(text: str) -> list[str]:
-    """Parse a comma/semicolon-separated box into a clean, de-duplicated list."""
-    terms = []
-    for part in str(text or "").replace(";", ",").split(","):
-        cleaned = " ".join(part.split())
-        if cleaned and cleaned not in terms:
-            terms.append(cleaned)
-    return terms
-
-
-split_artists = split_terms
-
-
-def matched_genre_for_profile(profile, genres) -> str | None:
-    """Return the first profile genre token that appears in ``genres``.
-
-    Matching is whole-word based on normalized text, so "rock" matches
-    "hard rock" and "classic rock", "pop" matches "dance pop", but "rap" does
-    not match "trap".
-    """
-    wanted = profile_spotify_genres(profile)
-    if not wanted or not genres:
-        return None
-    normalized = [normalize_genre(genre) for genre in genres if str(genre).strip()]
-    for token in wanted:
-        padded = f" {normalize_genre(token)} "
-        if padded.strip() and any(padded in f" {genre} " for genre in normalized):
-            return token
-    return None
-
-
-def _matches_genre(profile, genres) -> bool:
-    return matched_genre_for_profile(profile, genres) is not None
-
-
-def select_spotify_profile(profiles, playback: SpotifyPlayback | None, device_id: str, genres=None):
+def select_spotify_profile(profiles, playback: SpotifyPlayback | None, device_id: str):
     """Pick the profile for Spotify's current playback, or ``None``.
 
-    Precedence: an artist mapping (``spotify_artists``) wins over a genre
-    mapping (``spotify_genres`` against the genres from the optional Spotify
-    Web API lookup), which wins over the plain "Spotify profile" tag. When
-    several profiles match, the first one saved for the device wins. Nothing
-    is returned unless Spotify is actually playing.
+    Artist mappings win over the plain "Spotify profile" tag; when several
+    profiles match, the first one saved for the device wins. Nothing is
+    returned unless Spotify is actually playing.
     """
     if playback is None or not playback.playing:
         return None
@@ -245,9 +161,16 @@ def select_spotify_profile(profiles, playback: SpotifyPlayback | None, device_id
         if _matches_artist(profile, playback):
             return profile
     for profile in candidates:
-        if _matches_genre(profile, genres):
-            return profile
-    for profile in candidates:
         if getattr(profile, "spotify_profile", False):
             return profile
     return None
+
+
+def split_artists(text: str) -> list[str]:
+    """Parse the comma-separated artist box into a clean list."""
+    artists = []
+    for part in str(text or "").replace(";", ",").split(","):
+        cleaned = " ".join(part.split())
+        if cleaned and cleaned not in artists:
+            artists.append(cleaned)
+    return artists

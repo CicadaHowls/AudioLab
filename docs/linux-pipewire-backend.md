@@ -5,7 +5,7 @@ covered by tests; waiting for real-headset validation before EasyEffects is reti
 **Engine:** PipeWire `libpipewire-module-filter-chain` (no EasyEffects dependency, no root daemon).
 **Code:** [`src/audiolab/integrations/pipewire.py`](../src/audiolab/integrations/pipewire.py),
 [`src/audiolab/services/audio_backend.py`](../src/audiolab/services/audio_backend.py)
-**Tests:** [`tests/test_pipewire.py`](../tests/test_pipewire.py), [`tests/test_pipewire_ui.py`](../tests/test_pipewire_ui.py), [`tests/test_spotify_mpris.py`](../tests/test_spotify_mpris.py), [`tests/test_spotify_genres.py`](../tests/test_spotify_genres.py)
+**Tests:** [`tests/test_pipewire.py`](../tests/test_pipewire.py), [`tests/test_pipewire_ui.py`](../tests/test_pipewire_ui.py), [`tests/test_spotify_mpris.py`](../tests/test_spotify_mpris.py)
 
 ## What this backend does
 
@@ -285,41 +285,15 @@ module, network access or Spotify account is needed
 (`src/audiolab/services/spotify_mpris.py`).
 
 - **Profile tags:** each profile can carry a `spotify_profile: true` flag
-  ("Use the current EQ profile while Spotify plays"), a `spotify_artists:
-  ["..."]` list and/or a `spotify_genres: ["..."]` list (comma-separated
-  boxes). All are set in Troubleshooting > AudioLab PipeWire engine > "Spotify
-  auto-switch profile tags" for the current profile and are saved with it (so
-  they are included in profile export/import and `profiles.json`).
-- **Selection:** while Spotify is `Playing`, precedence is: artist mapping
-  (`spotify_artists`, exact match on Spotify's `xesam:artist`, case/whitespace
-  insensitive) > genre mapping (`spotify_genres`, whole-word match such as
-  "rock" → "hard rock", "rap" not matching "trap"; needs the optional Web API
-  lookup below) > the plain `spotify_profile` tag. Nothing is applied while
-  Spotify is paused, stopped, not running, or when no profile on the current
-  headset is tagged.
-- **Optional genre layer (Spotify Web API, plan B):** `src/audiolab/services/
-  spotify_genres.py` resolves the playing track's artist genres. The track id
-  comes straight from MPRIS (`mpris:trackid` / `xesam:url`), then
-  `GET /v1/tracks/{id}` → artists → `GET /v1/artists/{id}` → `genres`, using
-  the client-credentials flow (no user login, no browser redirect) with the
-  user's own free Spotify developer app credentials in
-  `~/.config/AudioLab/spotify_web_api.json` (`{"client_id": "...",
-  "client_secret": "..."}`, mode 600). The secret is never logged, shown in
-  the UI or put in the repo; the token is kept in memory only and artist
-  genres are cached in `spotify_web_cache.json` (mode 600; artist ids per
-  track 7 days, genres per artist 30 days) so repeated plays need no network.
-  Without credentials the lookup is skipped entirely (no network access) and
-  genre tags are ignored; the tag box shows "Spotify Web API: not set up" /
-  "configured". CLI: `PYTHONPATH=src .venv/bin/python -m
-  audiolab.services.spotify_genres [track-id-or-link]` prints the genres (or
-  the error) for a track or for whatever Spotify is playing, never the secret.
-  Lookups run in a background `_SpotifyGenreWorker`; while a lookup for the
-  current track is in flight the watcher shows "Looking up genres..." and
-  waits instead of first applying the plain-tag profile. A failed lookup
-  (rate limit, network, bad credentials) is noted in the Spotify status line
-  ("| genre lookup failed: ..."), is not retried for that track, and
-  selection falls back to artist mapping / plain tag. A result for a track
-  that is no longer playing is ignored.
+  ("Use the current EQ profile while Spotify plays") and/or a
+  `spotify_artists: ["..."]` list (comma-separated artist box). Both are set
+  in Troubleshooting > AudioLab PipeWire engine > "Spotify auto-switch profile
+  tags" for the current profile and are saved with it (so they are included in
+  profile export/import and `profiles.json`).
+- **Selection:** while Spotify is `Playing`, a profile whose artist list
+  matches the current artist(s) wins; otherwise the profile tagged
+  `spotify_profile` is used. Nothing is applied while Spotify is paused,
+  stopped, not running, or when no profile on the current headset is tagged.
 - **Watcher:** a 3 s timer polls `get_spotify_playback()` and
   `select_spotify_profile()`. When the match changes it switches through the
   same `_activate_profile()` → `_apply_pipewire()` path as game switching (in
@@ -405,37 +379,16 @@ For a flat profile while keeping the sink alive, pass
   while a game profile is active or during A/B/bypass/engine-off, apply failure
   retried, MPRIS error shown, turning it off restores, tag controls edit the
   current profile and sync on profile change, Spotify switch goes through the
-  in-place apply path, genre layer: waits for a pending lookup instead of
-  applying the plain tag, applies the genre-mapped profile with "(genre: ...)",
-  handles a result delivered synchronously, skips lookups when no profile has
-  genre tags or the Web API is not set up, no lookup while paused, ignores a
-  stale result after the track changes, falls back to the plain tag and shows
-  "genre lookup failed" on error without retrying that track, genre tag
-  controls + Web API status text, enabling with only a genre-tagged profile).
-- Unit tests: `tests/test_spotify_mpris.py` (19 tests) covers `busctl` JSON
-  parsing (playback status, metadata, missing fields, track id from
-  `mpris:trackid` / `xesam:url` / `spotify:track:` URI), read-only MPRIS
+  in-place apply path).
+- Unit tests: `tests/test_spotify_mpris.py` (14 tests) covers `busctl` JSON
+  parsing (playback status, metadata, missing fields), read-only MPRIS
   queries via a fake `busctl` (metadata only fetched while Playing, missing
   player → `None`, other errors raised, metadata failure still reports
-  playing), `select_spotify_profile` (artist mapping beats genre mapping beats
-  the plain tag, tag fallback, artist case/spacing, paused/none, per-device),
-  genre matching (whole-word, punctuation/case normalization, multi-word,
-  "rap" not matching "trap"), term-list cleaning and profile round-trip/
-  defaults of the Spotify fields.
-- Unit tests: `tests/test_spotify_genres.py` (27 tests) covers local
-  credentials (missing file, malformed JSON, missing fields, secret hidden in
-  `repr` and error text), `lookup_track_genres` with a fake HTTP layer (track
-  + artists fetched, lowercased/sorted genres, cache file written with mode
-  600, cached second lookup makes no requests, partial cache reuse, stale
-  cache refresh, 404 artist skipped, API errors propagate without bad cache
-  entries, `use_cache=False` neither reads nor writes the cache), readable
-  HTTP/network errors (bad credentials, 429 rate limit, 5xx, unreachable),
-  token request (POST `grant_type=client_credentials`, Basic auth header,
-  cached until near expiry, refreshed after expiry, missing token error),
-  the `lookup_spotify_genres` wrapper and the CLI (`main`) including track-id
-  parsing from links/URIs.
+  playing), `select_spotify_profile` (artist mapping beats the plain tag,
+  tag fallback, artist case/spacing, paused/none, per-device), artist list
+  cleaning and profile round-trip/defaults of the Spotify fields.
 - Full suite on Linux (offscreen Qt, `AUDIOLAB_BACKEND=apo` for the Windows
-  tests): 228 passed. `tests/conftest.py` isolates `APPDATA`/`XDG_CONFIG_HOME`
+  tests): 187 passed. `tests/conftest.py` isolates `APPDATA`/`XDG_CONFIG_HOME`
   and stubs informational message boxes so headless runs never block.
 - Live smoke test on PipeWire 1.6.12 with a temporary null sink (default sink
   left untouched): profile preamp -6 dB + +6 dB peaking at 1 kHz, Q 1.
@@ -504,16 +457,6 @@ For a flat profile while keeping the sink alive, pass
   present and the engine was untouched. A live Spotify *playing* switch was
   not triggered automatically during validation; the selection/watcher logic
   is covered by the fake-MPRIS unit and UI tests.
-- Spotify genre layer on the reference machine: the live UI lists six saved
-  profiles ("Personal listening profile", "Spotify - Pop", "Spotify - The
-  Weeknd", "Spotify - Daft Punk", "Spotify - Rock", "Spotify - Electronic")
-  with their artist/genre tags shown in the tag box, and the Web API status
-  reads "not set up - genre tags are ignored" pointing at
-  `~/.config/AudioLab/spotify_web_api.json`; the CLI reports the same and
-  exits 2 without touching the network. **The real Spotify Web API calls
-  (token + track/artist genre fetch) have not been exercised live yet** -
-  they need the user's own developer app credentials; the HTTP/token/caching
-  paths are covered by tests with faked HTTP.
 
 ## Not in this milestone / next steps
 
@@ -524,13 +467,9 @@ For a flat profile while keeping the sink alive, pass
   and loud phases (`verify` also plays the tone once per phase with no
   crossfade); normal Apply/profile changes update in place when the band layout
   is unchanged.
-- **Spotify genre lookup live verification:** the plan B code is complete and
-  tested with faked HTTP, but a real end-to-end run needs the user to create a
-  free Spotify developer app and save its Client ID/Secret in
-  `~/.config/AudioLab/spotify_web_api.json` (never in chat or the repo).
-  Spotify can also change which Web API fields/endpoints a new app may use;
-  if `/v1/artists/{id}` returns an error the status line shows it and
-  selection falls back to artist mappings / plain tag.
+- **Spotify genre lookup** (optional plan B on top of MPRIS artist/title:
+  map genre → profile through the Spotify Web API using a local config file
+  with the user's own developer app credentials, never stored in the repo).
 - **Word/region-aware Spotify title matching** is not done; artist matching is
   exact (case/whitespace-insensitive) against Spotify's `xesam:artist` list.
 - **Formats other than stereo** (currently fixed 2-channel `FL FR`).

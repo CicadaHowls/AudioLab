@@ -26,10 +26,8 @@ from audiolab.services.installed_games import scan_installed_games
 from audiolab.services.presets import list_preset_names, list_presets_for_device, make_preset_profile
 from audiolab.services.game_detection import find_running_game_profile, running_process_names
 from audiolab.services.spotify_mpris import (
-    SpotifyMprisError, get_spotify_playback, matched_genre_for_profile, select_spotify_profile, split_artists,
+    SpotifyMprisError, get_spotify_playback, select_spotify_profile, split_artists,
 )
-from audiolab.services import spotify_genres
-from audiolab.services.spotify_genres import SpotifyWebApiError, lookup_spotify_genres
 from audiolab.integrations.equalizer_apo import (
     apply_profile_to_config, diagnose_profile, discover_apo_config, discover_apo_editor, export_config, get_apo_status,
     list_windows_playback_devices, remember_config_path, resolve_device_pattern,
@@ -99,27 +97,6 @@ class _PipeWireMeasurementWorker(QThread):
             self.result_ready.emit(result)
 
 
-class _SpotifyGenreWorker(QThread):
-    """Background genre lookup so the UI never blocks on the Spotify Web API."""
-
-    done = Signal(str, object, object)  # track key, genres, error text or None
-
-    def __init__(self, key, playback, parent=None):
-        super().__init__(parent)
-        self.key = key
-        self.playback = playback
-
-    def run(self):
-        try:
-            genres = lookup_spotify_genres(self.playback)
-        except SpotifyWebApiError as error:
-            self.done.emit(self.key, [], str(error))
-        except Exception as error:  # never let a worker crash the app
-            self.done.emit(self.key, [], f"genre lookup failed: {error}")
-        else:
-            self.done.emit(self.key, list(genres or []), None)
-
-
 class AudioLabWindow(QMainWindow):
     AB_TONE_ROUNDS = 4
     AB_TONE_SECONDS = 3.0
@@ -144,13 +121,6 @@ class AudioLabWindow(QMainWindow):
         self._active_game_profile = None
         self._spotify_return_profile = None
         self._active_spotify_profile = None
-        self._spotify_track_key = None
-        self._spotify_genres: list[str] = []
-        self._spotify_genre_checked_key = None
-        self._spotify_genre_pending_key = None
-        self._spotify_genre_error = None
-        self._spotify_genre_worker = None
-        self._spotify_genre_starting = False
         self.audio_output = QAudioOutput(self)
         self.player = QMediaPlayer(self)
         self.player.setAudioOutput(self.audio_output)
@@ -702,20 +672,6 @@ class AudioLabWindow(QMainWindow):
         self.spotify_artists_edit.setPlaceholderText("Artists for this profile (comma-separated, optional), e.g. The Weeknd, Daft Punk")
         self.spotify_artists_edit.textEdited.connect(self._spotify_artists_changed)
         spotify_layout.addWidget(self.spotify_artists_edit)
-        self.spotify_genres_edit = QLineEdit()
-        self.spotify_genres_edit.setPlaceholderText(
-            "Genres for this profile (comma-separated, optional), e.g. rock, pop - needs Spotify Web API")
-        self.spotify_genres_edit.setToolTip(
-            "Artist genres are looked up through the Spotify Web API using your own free developer app "
-            "(client_id/client_secret kept in a local file, never in the app or chat). A genre match wins "
-            "over the plain Spotify tag; an artist match wins over both.")
-        self.spotify_genres_edit.textEdited.connect(self._spotify_genres_changed)
-        spotify_layout.addWidget(self.spotify_genres_edit)
-        self.spotify_web_status = QLabel("")
-        self.spotify_web_status.setWordWrap(True)
-        self.spotify_web_status.setStyleSheet("color:#555;")
-        self.spotify_web_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        spotify_layout.addWidget(self.spotify_web_status)
         box_layout.addWidget(spotify_box)
         self._sync_spotify_controls()
         return box
@@ -729,39 +685,12 @@ class AudioLabWindow(QMainWindow):
         self.spotify_artists_edit.blockSignals(True)
         self.spotify_artists_edit.setText(", ".join(getattr(self.profile, "spotify_artists", []) or []))
         self.spotify_artists_edit.blockSignals(False)
-        self.spotify_genres_edit.blockSignals(True)
-        self.spotify_genres_edit.setText(", ".join(getattr(self.profile, "spotify_genres", []) or []))
-        self.spotify_genres_edit.blockSignals(False)
-        self._refresh_spotify_web_status()
-
-    def _refresh_spotify_web_status(self):
-        label = getattr(self, "spotify_web_status", None)
-        if label is None:
-            return
-        path = spotify_genres.credentials_path()
-        try:
-            configured = spotify_genres.web_api_configured()
-            problem = ""
-        except Exception as error:
-            configured = False
-            problem = f" ({error})"
-        if configured:
-            label.setText(
-                f"Spotify Web API: configured ({path}) - genre-tagged profiles are active. "
-                "Genres are looked up only while Spotify plays, and cached locally.")
-        else:
-            label.setText(
-                "Spotify Web API: not set up - genre tags are ignored until you save your own free Spotify "
-                f"developer app's client_id and client_secret in {path} (plain artist tags still work).{problem}")
 
     def _spotify_tag_changed(self, checked):
         self.profile.spotify_profile = bool(checked)
 
     def _spotify_artists_changed(self, text):
         self.profile.spotify_artists = split_artists(text)
-
-    def _spotify_genres_changed(self, text):
-        self.profile.spotify_genres = split_artists(text)
 
     def _open_engine_folder(self):
         folder = pipewire_backend.engine_config_path().parent
@@ -2495,16 +2424,14 @@ class AudioLabWindow(QMainWindow):
             return
         device_id = self.device.currentData()
         tagged = any(
-            p.device_id == device_id and (getattr(p, "spotify_profile", False)
-                                          or getattr(p, "spotify_artists", None)
-                                          or getattr(p, "spotify_genres", None))
+            p.device_id == device_id and (getattr(p, "spotify_profile", False) or getattr(p, "spotify_artists", None))
             for p in self.profiles
         )
         if enabled and not tagged:
             QMessageBox.information(
                 self, "Tag a Spotify profile first",
                 "In Troubleshooting > AudioLab PipeWire engine, tick 'Use the current EQ profile while Spotify plays' "
-                "and/or list artists or genres on a saved profile before enabling automatic Spotify switching.")
+                "(and/or list artists) on a saved profile before enabling automatic Spotify switching.")
             self.auto_spotify_switch.blockSignals(True)
             self.auto_spotify_switch.setChecked(False)
             self.auto_spotify_switch.blockSignals(False)
@@ -2523,44 +2450,10 @@ class AudioLabWindow(QMainWindow):
                 self._activate_profile(self._spotify_return_profile, apply_to_apo=True, status_target="spotify")
             self._active_spotify_profile = None
             self._spotify_return_profile = None
-            self._spotify_track_key = None
-            self._spotify_genres = []
-            self._spotify_genre_checked_key = None
-            self._spotify_genre_pending_key = None
-            self._spotify_genre_error = None
             self.spotify_status.setText("Automatic Spotify switching is off.")
 
-    def _spotify_has_genre_tags(self) -> bool:
-        device_id = self.device.currentData()
-        return any(getattr(p, "spotify_genres", None) for p in self.profiles
-                   if getattr(p, "device_id", None) == device_id)
-
-    def _start_spotify_genre_lookup(self, key: str, playback):
-        worker = _SpotifyGenreWorker(key, playback, self)
-        worker.done.connect(self._spotify_genres_ready)
-        self._spotify_genre_worker = worker
-        worker.start()
-
-    def _spotify_genres_ready(self, key, genres, error):
-        if key != self._spotify_track_key:
-            return  # a newer track started while this lookup was in flight
-        if self._spotify_genre_pending_key == key:
-            self._spotify_genre_pending_key = None
-        self._spotify_genre_checked_key = key
-        self._spotify_genres = [str(g) for g in (genres or [])]
-        self._spotify_genre_error = error
-        if (not self._spotify_genre_starting and self._pipewire and self.auto_spotify_switch.isChecked()
-                and self.spotify_timer.isActive()):
-            self._poll_spotify_profile()
-
-    def _spotify_genre_note(self) -> str:
-        if (self._spotify_genre_error and self._spotify_track_key is not None
-                and self._spotify_genre_checked_key == self._spotify_track_key):
-            return f" | genre lookup failed: {self._spotify_genre_error}"
-        return ""
-
     def _poll_spotify_profile(self):
-        """Apply the Spotify-tagged / artist-mapped / genre-mapped profile while Spotify plays."""
+        """Apply the Spotify-tagged / artist-mapped profile while Spotify plays."""
         if not self._pipewire or not self.auto_spotify_switch.isChecked():
             return
         # Don't fight active measurement/A/B/bypass/device recovery flows.
@@ -2590,42 +2483,12 @@ class AudioLabWindow(QMainWindow):
                              else "Spotify is playing.")
         else:
             playback_text = f"Spotify {playback.status.lower()}."
-
-        # Optional genre lookup (plan B): only while playing, only when a saved
-        # profile on this headset has genre tags, only with Web API credentials,
-        # and only when the track has an id. Runs in the background and is cached.
-        track_key = None
-        if playback is not None and playback.playing:
-            track_key = playback.track_id or f"{playback.artist}|{playback.title}"
-        if track_key != self._spotify_track_key:
-            self._spotify_track_key = track_key
-            self._spotify_genres = []
-            self._spotify_genre_checked_key = None
-            self._spotify_genre_error = None
-        if (playback is not None and playback.playing and track_key != self._spotify_genre_checked_key
-                and playback.track_id and self._spotify_has_genre_tags()
-                and spotify_genres.web_api_configured()):
-            if self._spotify_genre_pending_key != track_key:
-                self._spotify_genre_pending_key = track_key
-                self._spotify_genre_starting = True
-                try:
-                    self._start_spotify_genre_lookup(track_key, playback)
-                finally:
-                    self._spotify_genre_starting = False
-            if self._spotify_genre_checked_key != track_key:
-                self.spotify_status.setText(f"{playback_text} Looking up genres...")
-                return
-
-        genre_note = self._spotify_genre_note()
-        matched = select_spotify_profile(
-            self.profiles, playback, device_id=self.device.currentData(), genres=self._spotify_genres)
-        genre_match = matched_genre_for_profile(matched, self._spotify_genres) if matched is not None else None
-        match_note = f" (genre: {genre_match})" if genre_match else ""
+        matched = select_spotify_profile(self.profiles, playback, device_id=self.device.currentData())
         if matched is None:
             if self._active_spotify_profile is None:
                 if playback is not None and playback.playing:
                     self.spotify_status.setText(
-                        f"{playback_text} No saved profile is tagged for Spotify on this headset.{genre_note}")
+                        f"{playback_text} No saved profile is tagged for Spotify on this headset.")
                 else:
                     self.spotify_status.setText(playback_text)
                 return
@@ -2634,16 +2497,14 @@ class AudioLabWindow(QMainWindow):
             self._active_spotify_profile = None
             self._spotify_return_profile = None
             if playback is not None and playback.playing:
-                self.spotify_status.setText(
-                    f"{playback_text} No saved profile is tagged for Spotify on this headset.{genre_note}")
+                self.spotify_status.setText(f"{playback_text} No saved profile is tagged for Spotify on this headset.")
             else:
                 self.spotify_status.setText("Spotify stopped; restored the previous profile.")
             return
         if matched == self._active_spotify_profile:
             # If something else changed the engine meanwhile, re-apply below.
             if (self._last_pipewire_status or {}).get("profile") == matched.name:
-                self.spotify_status.setText(
-                    f"Active Spotify profile: {matched.name}{match_note} | {playback_text}{genre_note}")
+                self.spotify_status.setText(f"Active Spotify profile: {matched.name} | {playback_text}")
                 return
         if self._active_spotify_profile is None:
             current = self.profile
@@ -2651,16 +2512,14 @@ class AudioLabWindow(QMainWindow):
                 current = next(
                     (p for p in self.profiles
                      if p.device_id == self.device.currentData() and not p.game_executable.strip()
-                     and not getattr(p, "spotify_profile", False) and not getattr(p, "spotify_artists", None)
-                     and not getattr(p, "spotify_genres", None)),
+                     and not getattr(p, "spotify_profile", False) and not getattr(p, "spotify_artists", None)),
                     EqualizerProfile("Default", self.device.currentData()))
             self._spotify_return_profile = current
         self._active_spotify_profile = matched
         self._activate_profile(matched, apply_to_apo=True, status_target="spotify")
         status = self._last_pipewire_status or {}
         if status.get("running") and status.get("profile") == matched.name:
-            self.spotify_status.setText(
-                f"Active Spotify profile: {matched.name}{match_note} | {playback_text}{genre_note}")
+            self.spotify_status.setText(f"Active Spotify profile: {matched.name} | {playback_text}")
         else:
             # Apply failed: forget the active match so the next poll retries.
             self._active_spotify_profile = None
