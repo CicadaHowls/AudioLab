@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import os
 import re
-import winreg
 from dataclasses import dataclass
 from pathlib import Path
+
+try:
+    import winreg
+except ImportError:  # non-Windows: registry lookups are skipped
+    winreg = None
 
 from .game_profiles import recommend_for_executable, recommend_for_game_name
 
@@ -25,18 +29,20 @@ class InstalledGame:
 def _read_reg_str(key, value_name: str) -> str | None:
     try:
         value, _ = winreg.QueryValueEx(key, value_name)
-    except OSError:
+    except (OSError, AttributeError):
         return None
     return str(value) if value else None
 
 
 def _steam_libraries() -> list[Path]:
     roots: list[Path] = []
-    reg_paths = [
-        (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
-        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
-        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
-    ]
+    reg_paths = []
+    if winreg is not None:
+        reg_paths = [
+            (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
+        ]
     for hive, subkey, name in reg_paths:
         try:
             with winreg.OpenKey(hive, subkey) as key:

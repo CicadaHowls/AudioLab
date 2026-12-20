@@ -214,10 +214,12 @@ def _install_fake_pipewire(monkeypatch, *, fail_default_wait=False, fail_launch=
 
     monkeypatch.setattr(pipewire, "_require_available", lambda: None)
     monkeypatch.setattr(pipewire, "pipewire_available", lambda: True)
+    monkeypatch.setattr(pipewire, "systemd_user_available", lambda: False)
     monkeypatch.setattr(pipewire, "_pw_dump", fake_dump)
     monkeypatch.setattr(pipewire, "_run_command", fake_run)
     monkeypatch.setattr(pipewire, "_launch_engine", fake_launch)
     monkeypatch.setattr(pipewire, "_is_our_engine", fake_is_our_engine)
+    monkeypatch.setattr(pipewire, "_find_engine_pids", lambda *args, **kwargs: [])
     if fail_default_wait:
         real_wait = pipewire._wait_for_default_sink
 
@@ -343,6 +345,192 @@ def test_apply_early_engine_exit_reports_error_without_state(monkeypatch):
 
     assert not pipewire.engine_state_path().exists()
     assert all(proc.poll() is not None for proc in state["procs"].values())
+
+
+def _install_fake_service(monkeypatch, *, fail_restart=False):
+    """Fake the systemd user service lifecycle without touching the real manager."""
+    hardware = "alsa_output.usb-headset"
+    state = {
+        "active": False,
+        "enabled": False,
+        "pid": 5150,
+        "default_id": 47,
+        "commands": [],
+    }
+
+    def fake_dump():
+        objects = []
+        if state["active"]:
+            objects.append(_node(107, pipewire.ENGINE_INPUT_NODE, "Audio/Sink"))
+            objects.append(_node(108, pipewire.ENGINE_OUTPUT_NODE, "Stream/Output/Audio"))
+        objects.append(_node(47, hardware, "Audio/Sink"))
+        default_name = pipewire.ENGINE_INPUT_NODE if state["default_id"] == 107 else hardware
+        objects.append(_metadata(default_name))
+        return objects
+
+    def fake_run(command, *, timeout=10.0, check=True):
+        state["commands"].append(tuple(command))
+        returncode, out, err = 0, "", ""
+        if command[:2] == ["wpctl", "set-default"]:
+            state["default_id"] = int(command[2])
+        elif command[:3] == ["systemctl", "--user", "restart"]:
+            if fail_restart:
+                returncode, err = 1, "Job for audiolab-eq.service failed."
+            else:
+                state["active"] = True
+        elif command[:3] == ["systemctl", "--user", "stop"]:
+            state["active"] = False
+        elif command[:3] == ["systemctl", "--user", "enable"]:
+            state["enabled"] = True
+        elif command[:4] == ["systemctl", "--user", "disable", "--now"]:
+            state["active"] = False
+            state["enabled"] = False
+        if check and returncode != 0:
+            raise pipewire.PipeWireError(f"{' '.join(command)} failed ({returncode}): {err}")
+        return subprocess.CompletedProcess(command, returncode, out, err)
+
+    def fake_is_our_engine(pid, config_path_override=None):
+        return bool(state["active"] and pid == state["pid"])
+
+    monkeypatch.setattr(pipewire, "_require_available", lambda: None)
+    monkeypatch.setattr(pipewire, "pipewire_available", lambda: True)
+    monkeypatch.setattr(pipewire, "systemd_user_available", lambda: True)
+    monkeypatch.setattr(pipewire, "_service_active", lambda: state["active"])
+    monkeypatch.setattr(pipewire, "_service_enabled", lambda: state["enabled"])
+    monkeypatch.setattr(
+        pipewire,
+        "_service_main_pid",
+        lambda: state["pid"] if state["active"] else None,
+    )
+    monkeypatch.setattr(
+        pipewire,
+        "_service_query",
+        lambda: {
+            "active": state["active"],
+            "enabled": state["enabled"],
+            "main_pid": state["pid"] if state["active"] else None,
+        },
+    )
+    monkeypatch.setattr(pipewire, "_pw_dump", fake_dump)
+    monkeypatch.setattr(pipewire, "_run_command", fake_run)
+    monkeypatch.setattr(pipewire, "_is_our_engine", fake_is_our_engine)
+    monkeypatch.setattr(pipewire, "_find_engine_pids", lambda *args, **kwargs: [])
+
+    def fail_launch(*args, **kwargs):
+        raise AssertionError("direct process launch must not be used in service mode")
+
+    monkeypatch.setattr(pipewire, "_launch_engine", fail_launch)
+    return state, hardware
+
+
+def test_render_service_unit_runs_engine_and_hook():
+    pipewire.engine_config_path().parent.mkdir(parents=True, exist_ok=True)
+    text = pipewire.render_service_unit("My Profile")
+    assert "Description=AudioLab PipeWire EQ engine" in text
+    assert f"ExecStart=\"{pytest.importorskip('shutil').which('pipewire') or '/usr/bin/pipewire'}\"" in text
+    assert f"-c \"{pipewire.engine_config_path()}\"" in text
+    assert "ExecStartPost=" in text and "-m audiolab.integrations.pipewire poststart" in text
+    assert "Restart=on-failure" in text
+    assert "WantedBy=default.target" in text
+    assert "PartOf=pipewire.service" in text
+    assert "Environment=PYTHONPATH=" in text
+
+
+def test_apply_and_bypass_with_systemd_service(monkeypatch):
+    state, hardware = _install_fake_service(monkeypatch)
+    profile = EqualizerProfile("Service Game", "arctis_nova_7", [2.0] + [0.0] * 9, preamp_db=-2.0)
+
+    status = pipewire.apply_profile(profile, wait_seconds=0.5)
+
+    assert status["ok"] is True
+    assert status["running"] is True
+    assert status["pid"] == 5150
+    assert status["mode"] == "service"
+    assert status["service_active"] is True
+    assert status["service_enabled"] is True
+    assert pipewire.engine_unit_path().exists()
+    unit = pipewire.engine_unit_path().read_text(encoding="utf-8")
+    assert "<disabled>" not in unit
+    assert "Service Game" in unit
+    saved = json.loads(pipewire.engine_state_path().read_text(encoding="utf-8"))
+    assert saved["mode"] == "service" and saved["pid"] == 5150
+    assert state["active"] and state["enabled"]
+    assert ("systemctl", "--user", "daemon-reload") in state["commands"]
+    assert ("systemctl", "--user", "enable", pipewire.ENGINE_UNIT_NAME) in state["commands"]
+    assert ("systemctl", "--user", "restart", pipewire.ENGINE_UNIT_NAME) in state["commands"]
+
+    result = pipewire.bypass_engine()
+
+    assert result["stopped"] is True
+    assert result["restored_default_sink"] == hardware
+    assert ("systemctl", "--user", "disable", "--now", pipewire.ENGINE_UNIT_NAME) in state["commands"]
+    assert not state["active"] and not state["enabled"]
+    assert state["default_id"] == 47
+    assert not pipewire.engine_state_path().exists()
+    after = pipewire.get_pipewire_status()
+    assert after["running"] is False and after["service_active"] is False
+
+
+def test_service_apply_failure_disables_unit_and_clears_state(monkeypatch):
+    state, _ = _install_fake_service(monkeypatch, fail_restart=True)
+    profile = EqualizerProfile("Broken", "device", [1.0] + [0.0] * 9)
+
+    with pytest.raises(pipewire.PipeWireError, match="failed"):
+        pipewire.apply_profile(profile, wait_seconds=0.5)
+
+    assert ("systemctl", "--user", "disable", "--now", pipewire.ENGINE_UNIT_NAME) in state["commands"]
+    assert not state["active"] and not state["enabled"]
+    assert state["default_id"] == 47
+    assert not pipewire.engine_state_path().exists()
+
+
+def test_service_status_tracks_main_pid_after_restart(monkeypatch):
+    state, _ = _install_fake_service(monkeypatch)
+    pipewire._atomic_write_text(
+        pipewire.engine_state_path(),
+        json.dumps({"pid": 9999, "mode": "service", "profile": "Old", "make_default": True,
+                    "previous_default_sink": "alsa_output.usb-headset"}),
+    )
+    state["active"] = True
+    status = pipewire.get_pipewire_status()
+    assert status["running"] is True
+    assert status["pid"] == 5150
+    assert status["profile"] == "Old"
+
+
+def test_poststart_restores_default_only_when_expected(monkeypatch):
+    state, hardware = _install_fake_service(monkeypatch)
+    state["active"] = True
+    pipewire._atomic_write_text(
+        pipewire.engine_state_path(),
+        json.dumps({
+            "pid": 5150, "mode": "service", "profile": "P", "make_default": True,
+            "previous_default_sink": hardware, "target_sink": hardware,
+        }),
+    )
+
+    assert pipewire.poststart() == 0
+    assert state["default_id"] == 107
+    assert ("wpctl", "set-default", "107") in state["commands"]
+
+    # If the user chose a different sink meanwhile, poststart must not override it.
+    state["commands"].clear()
+    state["default_id"] = 47
+    other = "alsa_output.hdmi"
+    original_dump = pipewire._pw_dump
+
+    def dump_with_other_default():
+        dump = original_dump()
+        for item in dump:
+            if item.get("type") == "PipeWire:Interface:Metadata":
+                for entry in item.get("metadata", []):
+                    if entry.get("key") == "default.audio.sink":
+                        entry["value"] = {"name": other}
+        return dump
+
+    monkeypatch.setattr(pipewire, "_pw_dump", dump_with_other_default)
+    assert pipewire.poststart() == 0
+    assert not any(cmd[:2] == ("wpctl", "set-default") for cmd in state["commands"])
 
 
 def test_status_reports_missing_tools_gracefully(monkeypatch):
