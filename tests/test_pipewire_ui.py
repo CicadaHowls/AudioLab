@@ -188,6 +188,25 @@ def test_diagnostics_report_pipewire_state(qtbot, monkeypatch):
     assert "PipeWire (PipeWire 1.6.12)" in text
 
 
+def test_diagnostics_flag_conflicting_smart_filter(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+    window.apply_btn.click()
+    original = pipewire_backend.diagnose_pipewire
+
+    def diagnose_with_easyeffects():
+        diag = original()
+        diag["conflicting_filters"] = ["Easy Effects Sink"]
+        return diag
+
+    monkeypatch.setattr(pipewire_backend, "diagnose_pipewire", diagnose_with_easyeffects)
+
+    text, ok = window._diagnostics_text()
+
+    assert ok is False
+    assert "[CHECK] Easy Effects Sink is running" in text
+    assert "Quit EasyEffects" in text
+
+
 def test_ab_test_applies_obvious_profile_and_restores(qtbot, monkeypatch):
     window, backend = _window(qtbot, monkeypatch)
     window.profile.name = "Music"

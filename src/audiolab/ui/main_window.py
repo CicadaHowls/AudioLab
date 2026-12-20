@@ -751,6 +751,15 @@ class AudioLabWindow(QMainWindow):
             lines.append(f"[{'OK' if path else 'MISSING'}] {name}: {path or 'not found'}")
         ok = bool(diag["ok"] and status.get("available"))
         lines.append("")
+        conflicting = diag.get("conflicting_filters") or []
+        if conflicting:
+            ok = False
+            lines.append(
+                f"[CHECK] {', '.join(conflicting)} is running and may intercept AudioLab's engine output."
+            )
+            lines.append(
+                "        Quit EasyEffects before applying the EQ; it is not needed with the PipeWire backend."
+            )
         if not status.get("available"):
             lines.append("[CHECK] PipeWire backend unavailable (pipewire/pw-dump/wpctl missing or PipeWire is not running).")
         elif status.get("running"):

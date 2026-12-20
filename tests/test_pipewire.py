@@ -573,6 +573,35 @@ def test_poststart_restores_default_only_when_expected(monkeypatch):
     assert not any(cmd[:2] == ("wpctl", "set-default") for cmd in state["commands"])
 
 
+def test_diagnose_reports_conflicting_smart_filter(monkeypatch):
+    monkeypatch.setattr(pipewire.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        pipewire,
+        "_run_command",
+        lambda command, **kwargs: subprocess.CompletedProcess(command, 0, "PipeWire 1.6.12\n", ""),
+    )
+    monkeypatch.setattr(
+        pipewire,
+        "get_pipewire_status",
+        lambda: {"available": True, "running": False, "default_sink": "alsa_output.usb-headset"},
+    )
+    easyeffects = _node(77, "easyeffects_sink", "Audio/Sink")
+    easyeffects["info"]["props"]["application.id"] = "com.github.wwmm.easyeffects"
+    monkeypatch.setattr(
+        pipewire,
+        "_pw_dump",
+        lambda: [easyeffects, _node(47, "alsa_output.usb-headset", "Audio/Sink")],
+    )
+
+    diag = pipewire.diagnose_pipewire()
+
+    assert diag["ok"] is True
+    assert diag["conflicting_filters"] == ["easyeffects_sink"]
+
+    monkeypatch.setattr(pipewire, "_pw_dump", lambda: [_node(47, "alsa_output.usb-headset", "Audio/Sink")])
+    assert pipewire.diagnose_pipewire()["conflicting_filters"] == []
+
+
 def test_status_reports_missing_tools_gracefully(monkeypatch):
     monkeypatch.setattr(pipewire, "pipewire_available", lambda: False)
     status = pipewire.get_pipewire_status()

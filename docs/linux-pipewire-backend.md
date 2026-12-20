@@ -167,7 +167,8 @@ Apply notes:
 - **Troubleshooting** lists the engine config/log/unit paths with an "Open
   engine folder" button, a PipeWire engine box, and diagnostics that report
   tool availability, engine state, default-sink state, missed service enable,
-  and recent engine log lines when the engine is down. "Export diagnostics
+  a running EasyEffects sink (which can intercept the engine output), and
+  recent engine log lines when the engine is down. "Export diagnostics
   report" writes `pipewire_status` instead of `apo_status`.
 - **A/B test sound (obvious)** applies a +12 dB @ 1 kHz test profile through
   the engine and restores the saved profile on the next click (the PipeWire
@@ -207,16 +208,18 @@ For a flat profile while keeping the sink alive, pass
 
 ## Verification performed
 
-- Unit tests: `tests/test_pipewire.py` (21 tests) covers rendering, validation,
+- Unit tests: `tests/test_pipewire.py` (22 tests) covers rendering, validation,
   preamp math, target pinning, default-sink parsing, apply/reapply/bypass
   lifecycle, failure rollback, output-link verification (smart-filter
-  interception and missing link), missing-tool behavior, and the fake systemd
-  service lifecycle (enable/restart/disable, MainPID tracking, poststart rules).
-- UI tests: `tests/test_pipewire_ui.py` (9 tests) drives `AudioLabWindow` on
+  interception and missing link), conflicting-filter diagnostics (EasyEffects),
+  missing-tool behavior, and the fake systemd service lifecycle
+  (enable/restart/disable, MainPID tracking, poststart rules).
+- UI tests: `tests/test_pipewire_ui.py` (10 tests) drives `AudioLabWindow` on
   the PipeWire backend with an in-memory engine: apply, apply failure, bypass +
-  restore, restore failure, diagnostics, A/B test, auto-apply, game auto-switch.
+  restore, restore failure, diagnostics (including the conflicting-filter
+  warning), A/B test, auto-apply, game auto-switch.
 - Full suite on Linux (offscreen Qt, `AUDIOLAB_BACKEND=apo` for the Windows
-  tests): 115 passed. `tests/conftest.py` isolates `APPDATA`/`XDG_CONFIG_HOME`
+  tests): 117 passed. `tests/conftest.py` isolates `APPDATA`/`XDG_CONFIG_HOME`
   and stubs informational message boxes so headless runs never block.
 - Live smoke test on PipeWire 1.6.12 with a temporary null sink (default sink
   left untouched): profile preamp -6 dB + +6 dB peaking at 1 kHz, Q 1.

@@ -1104,10 +1104,26 @@ def diagnose_pipewire() -> dict[str, Any]:
             version = "\n".join(part for part in (result.stdout.strip(), result.stderr.strip()) if part).strip() or None
         except PipeWireError:
             version = None
+    conflicting_filters: list[str] = []
+    if tools["pw-dump"]:
+        try:
+            dump = _pw_dump()
+        except PipeWireError:
+            dump = []
+        for obj in dump:
+            entry = _node_entry(obj)
+            if entry is None or entry["media_class"] != "Audio/Sink":
+                continue
+            props = (obj.get("info") or {}).get("props") or {}
+            app = str(props.get("application.id") or props.get("application.name") or "")
+            haystack = f"{entry['name']} {app}".lower()
+            if "easyeffects" in haystack:
+                conflicting_filters.append(str(entry["description"] or entry["name"]))
     return {
         "ok": bool(tools["pipewire"] and tools["pw-dump"] and tools["wpctl"]),
         "tools": tools,
         "pipewire_version": version,
+        "conflicting_filters": sorted(set(conflicting_filters)),
         "status": get_pipewire_status(),
     }
 
