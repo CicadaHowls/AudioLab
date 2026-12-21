@@ -1,5 +1,11 @@
 ﻿# Changelog
 
+## 0.9.1 - 2026-12-21 (Linux hotfix: cold-boot startup race)
+
+### Fixed
+- `audiolab-eq.service` now runs a non-fatal `ExecStartPre` readiness wait (up to ~8 s) for the session PipeWire and WirePlumber daemons (`pw-cli info 0` + `wpctl status`) before launching its own `pipewire -c` filter-chain instance. On a cold boot the engine, `pipewire.service` and `wireplumber.service` started in the same second; the session graph wedged (all nodes stayed `suspended`, streams never negotiated, `wpctl status` stopped answering) and the desktop was silent until the PipeWire stack and the engine were restarted. The guard is written on the next Apply / in-place update; existing installs can also regenerate the unit with `render_service_unit`.
+- Docs: "No sound after login" troubleshooting steps in `docs/linux-pipewire-backend.md`.
+
 ## 0.9.0 - 2026-12-20 (Linux Phase 2: native PipeWire engine)
 
 ### Added

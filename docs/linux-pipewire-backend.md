@@ -1,6 +1,6 @@
 # Linux PipeWire Backend (Phase 2)
 
-**Status:** Phase 2 complete (AudioLab 0.9.0, 2026-12-20). Backend, systemd user
+**Status:** Phase 2 complete (AudioLab 0.9.0, 2026-12-20; 0.9.1 hotfix 2026-12-21). Backend, systemd user
 service and the Linux UI path are implemented and covered by 220 tests; validated
 on the Arctis Nova 7 (measured response, A/B, listening checks with Fortnite/WoWs,
 Discord, Spotify and a browser, USB dongle replug, logout/login restart) and
@@ -68,6 +68,12 @@ a direct child process:
   the state says the profile should be default and the current default is still
   the previous device, the engine target, or AudioLab's sink — it never
   overrides a device the user picked later.
+- `ExecStartPre` waits (up to ~8 s, never fatal) until the session PipeWire
+  and WirePlumber daemons answer `pw-cli info 0` / `wpctl status` before the
+  engine's own `pipewire` instance connects. Without it, a cold boot where the
+  engine started in the same second as `pipewire.service`/`wireplumber.service`
+  could wedge the session graph (`suspended` filter nodes, no audio, `wpctl`
+  hanging) until the whole PipeWire stack was restarted.
 - The unit is `PartOf=pipewire.service`, so it restarts with PipeWire.
 - `bypass_engine()` runs `disable --now`: a bypassed engine stays off after the
   next login until the user applies a profile again.
@@ -514,6 +520,25 @@ and the rounded values were written back on the next Apply/auto-apply.
   launcher-only `wgc.exe` do not trigger it.
 - EasyEffects was retired (RPM removed, `~/.config/easyeffects` removed, repo
   references cleaned) and AudioLab released as **0.9.0**.
+
+## Troubleshooting: no sound after login (stuck PipeWire graph)
+
+Symptom: the UI says the engine is active and the default sink is
+`audiolab.eq_input`, but nothing is audible; `pw-top` shows the `audiolab.eq_*`
+nodes (and new `pw-play` streams) as `S`/suspended with rate 0, and `wpctl
+status` / `pw-dump` hang or return nothing. Restarting only `audiolab-eq.service`
+does not clear it — the session daemon itself is stuck. Restart the session
+audio stack (no root needed; playing apps reconnect):
+
+```bash
+systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service
+systemctl --user restart audiolab-eq.service
+```
+
+Verify with `timeout 5 wpctl status` (must list `audiolab.eq_input` and the
+Arctis sink) and play something. 0.9.1's `ExecStartPre` readiness wait prevents
+this at cold boot; if the unit on disk predates 0.9.1, re-apply the profile or
+re-render it with `render_service_unit` and run `systemctl --user daemon-reload`.
 
 ## Not in Phase 2 / next steps
 

@@ -232,6 +232,10 @@ PartOf=pipewire.service
 [Service]
 Type=simple
 Environment=PYTHONPATH={pythonpath}
+# Wait (up to ~8 s, never fatal) for the main PipeWire/WirePlumber daemons to
+# answer before connecting this separate pipewire instance; starting the
+# filter-chain while the session daemon is still booting can wedge the graph.
+ExecStartPre=/bin/sh -c 'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do timeout 1 pw-cli info 0 >/dev/null 2>&1 && timeout 1 wpctl status >/dev/null 2>&1 && exit 0; sleep 0.5; done; exit 0'
 ExecStart={_unit_quote(pipewire_bin)} -c {_unit_quote(str(config_file))}
 ExecStartPost={_unit_quote(python_bin)} -m audiolab.integrations.pipewire poststart
 Restart=on-failure

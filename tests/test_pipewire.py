@@ -479,6 +479,9 @@ def test_render_service_unit_runs_engine_and_hook():
     assert f"ExecStart=\"{pytest.importorskip('shutil').which('pipewire') or '/usr/bin/pipewire'}\"" in text
     assert f"-c \"{pipewire.engine_config_path()}\"" in text
     assert "ExecStartPost=" in text and "-m audiolab.integrations.pipewire poststart" in text
+    assert "ExecStartPre=/bin/sh -c '" in text
+    assert "pw-cli info 0" in text and "wpctl status" in text
+    assert text.index("ExecStartPre=") < text.index("ExecStart=")
     assert "Restart=on-failure" in text
     assert "WantedBy=default.target" in text
     assert "PartOf=pipewire.service" in text
