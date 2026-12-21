@@ -1,5 +1,7 @@
+import json
+
 from audiolab.services.installed_games import (
-    InstalledGame, _pick_exe, _pick_linux_exe, scan_steam_games,
+    InstalledGame, _pick_exe, _pick_linux_exe, scan_heroic_games, scan_steam_games,
 )
 from pathlib import Path
 
@@ -93,6 +95,81 @@ def test_pick_linux_exe_finds_native_binary(tmp_path: Path):
 def test_installed_game_has_appid_default():
     game = InstalledGame("X", "x.exe", "Steam")
     assert game.appid == ""
+
+
+def test_scan_heroic_games_reads_flatpak_legendary_installed_json(tmp_path: Path, monkeypatch):
+    home = tmp_path / "home"
+    legendary = home / ".var" / "app" / "com.heroicgameslauncher.hgl" / "config" / "heroic" / "legendaryConfig" / "legendary"
+    legendary.mkdir(parents=True)
+    install = home / "Games" / "Heroic" / "Fortnite"
+    exe = install / "FortniteGame" / "Binaries" / "Win64" / "FortniteClient-Win64-Shipping_EAC_EOS.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_text("", encoding="utf-8")
+    (install / "Engine").mkdir()
+    (install / "Engine" / "FortniteBootstrapper.exe").write_text("", encoding="utf-8")
+    (legendary / "installed.json").write_text(json.dumps({
+        "Fortnite": {
+            "app_name": "Fortnite",
+            "title": "Fortnite",
+            "install_path": str(install),
+            "executable": r"FortniteGame\Binaries\Win64\FortniteClient-Win64-Shipping_EAC_EOS.exe",
+            "platform": "Windows",
+        },
+    }), encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.delenv("HEROIC_CONFIG_DIR", raising=False)
+
+    games = scan_heroic_games()
+
+    assert [(g.name, g.exe_name, g.source, g.appid) for g in games] == [
+        ("Fortnite", "FortniteClient-Win64-Shipping_EAC_EOS.exe", "Heroic", "")]
+    assert games[0].path == str(exe)
+
+
+def test_scan_heroic_games_falls_back_to_pick_exe_when_manifest_path_missing(tmp_path: Path, monkeypatch):
+    home = tmp_path / "home"
+    legendary = home / ".var" / "app" / "com.heroicgameslauncher.hgl" / "config" / "heroic" / "legendaryConfig" / "legendary"
+    legendary.mkdir(parents=True)
+    install = home / "Games" / "Heroic" / "Fortnite"
+    exe = install / "FortniteGame" / "Binaries" / "Win64" / "FortniteClient-Win64-Shipping.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_text("", encoding="utf-8")
+    (legendary / "installed.json").write_text(json.dumps({
+        "Fortnite": {
+            "app_name": "Fortnite",
+            "title": "Fortnite",
+            "install_path": str(install),
+            "executable": r"FortniteGame\Binaries\Win64\Removed.exe",
+        },
+    }), encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.delenv("HEROIC_CONFIG_DIR", raising=False)
+
+    games = scan_heroic_games()
+
+    assert [(g.name, g.exe_name, g.source) for g in games] == [
+        ("Fortnite", "FortniteClient-Win64-Shipping.exe", "Heroic")]
+
+
+def test_scan_heroic_games_skips_missing_install_and_uses_config_override(tmp_path: Path, monkeypatch):
+    config = tmp_path / "heroic-config"
+    legendary = config / "legendaryConfig" / "legendary"
+    legendary.mkdir(parents=True)
+    install = tmp_path / "sideload"
+    install.mkdir()
+    (install / "Demo.exe").write_text("", encoding="utf-8")
+    (legendary / "installed.json").write_text(json.dumps({
+        "Demo": {"title": "Demo", "install_path": str(install), "executable": "Demo.exe"},
+        "Gone": {"title": "Gone", "install_path": str(tmp_path / "missing"), "executable": "Gone.exe"},
+    }), encoding="utf-8")
+    monkeypatch.setenv("HEROIC_CONFIG_DIR", str(config))
+    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
+
+    games = scan_heroic_games()
+
+    assert [(g.name, g.exe_name, g.source) for g in games] == [("Demo", "Demo.exe", "Heroic")]
 
 
 def test_scan_steam_games_does_not_duplicate_symlinked_steam_roots(tmp_path: Path, monkeypatch):

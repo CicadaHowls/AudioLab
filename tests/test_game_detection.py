@@ -34,6 +34,23 @@ def test_proton_process_extracts_game_exe_and_steam_appid():
     assert wine is True
 
 
+def test_proton_fortnite_eac_launch_matches_rule():
+    names, appids, wine = _extract_pid_names_and_appids(
+        42, "FortniteClient-",
+        [r"Z:\home\user\Games\Heroic\Fortnite\FortniteGame\Binaries\Win64\FortniteClient-Win64-Shipping_EAC_EOS.exe",
+         "-epicapp=Fortnite"],
+        b"WINEPREFIX=/home/user/Games/Heroic/Prefixes/Fortnite\0")
+    assert "fortniteclient-win64-shipping_eac_eos.exe" in names
+    assert wine is True
+    rule = GameRule("fortnite", "Fortnite",
+                    executables=["FortniteClient-Win64-Shipping.exe",
+                                 "FortniteClient-Win64-Shipping_EAC_EOS.exe"])
+    process = RunningProcess(pid=42, comm="FortniteClient-",
+                             exe_names=frozenset(names), native_wine=wine)
+    result = detect_game([rule], [process], None)
+    assert result.background_rule is rule
+
+
 def test_detection_prefers_focused_rule_over_background_rule():
     rpg = GameRule("rpg", "RPG", executables=["rpg.exe"])
     shooter = GameRule("fps", "Shooter", executables=["fps.exe"])

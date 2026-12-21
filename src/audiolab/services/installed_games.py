@@ -249,10 +249,93 @@ def scan_epic_games() -> list[InstalledGame]:
     return games
 
 
+def _heroic_config_dirs() -> list[Path]:
+    home = Path.home()
+    dirs: list[Path] = []
+    override = os.environ.get("HEROIC_CONFIG_DIR", "").strip()
+    if override:
+        dirs.append(Path(override))
+    xdg_config = Path(os.environ.get("XDG_CONFIG_HOME", home / ".config"))
+    dirs.extend([
+        xdg_config / "heroic",
+        home / ".config" / "heroic",
+        home / ".var" / "app" / "com.heroicgameslauncher.hgl" / "config" / "heroic",
+        home / ".var" / "app" / "com.heroicgameslauncher.hgl" / "data" / "heroic",
+    ])
+    unique: list[Path] = []
+    seen = set()
+    for directory in dirs:
+        resolved = str(directory).casefold()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        unique.append(directory)
+    return unique
+
+
+def _heroic_installed_files(config_dir: Path) -> list[Path]:
+    candidates = [
+        config_dir / "legendaryConfig" / "legendary" / "installed.json",
+        config_dir / "legendary" / "installed.json",
+        config_dir / "store" / "legendary" / "installed.json",
+    ]
+    return [candidate for candidate in candidates if candidate.is_file()]
+
+
+def _heroic_exe(install_dir: Path, executable: str, game_name: str) -> Path | None:
+    raw = (executable or "").strip().strip('"')
+    if raw:
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            candidate = install_dir / raw.replace("\\", "/").lstrip("/")
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            pass
+    picked = _pick_exe(install_dir, game_name)
+    if picked:
+        return picked
+    return _pick_linux_exe(install_dir, game_name)
+
+
+def scan_heroic_games() -> list[InstalledGame]:
+    """Detect Epic/GOG games installed through Heroic (Flatpak or native)."""
+    games: list[InstalledGame] = []
+    seen = set()
+    for config_dir in _heroic_config_dirs():
+        for installed_file in _heroic_installed_files(config_dir):
+            try:
+                data = __import__("json").loads(installed_file.read_text(encoding="utf-8", errors="ignore"))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            for app_name, entry in data.items():
+                if not isinstance(entry, dict):
+                    continue
+                name = str(entry.get("title") or entry.get("app_title") or app_name or "").strip()
+                install = str(entry.get("install_path") or "").strip()
+                if not name or not install:
+                    continue
+                install_dir = Path(install).expanduser()
+                if not install_dir.is_dir():
+                    continue
+                exe = _heroic_exe(install_dir, str(entry.get("executable") or ""), name)
+                if not exe:
+                    continue
+                game = InstalledGame(name=name, exe_name=exe.name, source="Heroic", path=str(exe))
+                if game.key in seen:
+                    continue
+                seen.add(game.key)
+                games.append(game)
+    return games
+
+
 def scan_installed_games() -> list[InstalledGame]:
     found: list[InstalledGame] = []
     seen = set()
-    for game in [*scan_steam_games(), *scan_epic_games()]:
+    for game in [*scan_steam_games(), *scan_epic_games(), *scan_heroic_games()]:
         if game.key in seen:
             continue
         seen.add(game.key)

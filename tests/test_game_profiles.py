@@ -22,6 +22,7 @@ def test_recommendations_for_requested_games():
     assert recommend_for_game_name("World of Warships").goal == "cinematic"
     assert recommend_for_game_name("Metro Exodus").goal == "immersive_fps"
     assert recommend_for_executable("FortniteClient-Win64-Shipping.exe").key == "fortnite"
+    assert recommend_for_executable("FortniteClient-Win64-Shipping_EAC_EOS.exe").key == "fortnite"
 
 
 def test_game_profile_note_mentions_game_recommendation():

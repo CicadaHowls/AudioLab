@@ -3533,7 +3533,7 @@ class AudioLabWindow(QMainWindow):
         self.installed_game_pick.setMinimumContentsLength(10)
         self.installed_game_pick.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         scan_games = QPushButton("Scan installed games")
-        scan_games.setToolTip("Scan common Steam/Epic locations for installed games (files/folders only).")
+        scan_games.setToolTip("Scan common Steam/Epic/Heroic locations for installed games (files/folders only).")
         scan_games.clicked.connect(self._scan_installed_games)
         use_game = QPushButton("Use selected")
         use_game.clicked.connect(self._use_installed_game)
@@ -3795,7 +3795,7 @@ class AudioLabWindow(QMainWindow):
             "Review the curve, then click Save profile to keep it.")
 
     def _scan_installed_games(self):
-        self._set_status_indicator("warn", "Scanning installed games (Steam/Epic)...")
+        self._set_status_indicator("warn", "Scanning installed games (Steam/Epic/Heroic)...")
         QApplication.processEvents()
         try:
             games = scan_installed_games()
