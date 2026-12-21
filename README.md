@@ -1,10 +1,10 @@
 ﻿# AudioLab
 
-AudioLab is a Windows desktop equalizer for headphones (starting with SteelSeries Arctis Nova 7 and Sennheiser MOMENTUM 5 Wireless). It uses its own floating-point DSP implementation and a PySide6 interface.
+AudioLab is a desktop equalizer for headphones (starting with SteelSeries Arctis Nova 7 and Sennheiser MOMENTUM 5 Wireless). It uses its own floating-point DSP implementation and a PySide6 interface. It runs on Windows (Equalizer APO bridge today) and on Linux (native PipeWire engine, v0.9.0).
 
-**Current mode (v0.8.1 bridge):** system-wide EQ is applied through an **Equalizer APO** bridge (temporary). The long-term goal is a self-contained native Windows system-wide EQ with no Equalizer APO dependency.
+**Windows mode (bridge):** system-wide EQ is applied through an **Equalizer APO** bridge (temporary). The long-term goal is a self-contained native Windows system-wide EQ with no Equalizer APO dependency.
 
-**Linux (Phase 2, in progress):** a native **PipeWire filter-chain backend** is wired into the Linux UI and runs as a systemd user service (`audiolab-eq.service`), with Apply/Bypass, diagnostics, a measured effect check (1 kHz tone through the engine, PASS/FAIL), tone A/B and Live A/B (your EQ vs flat on your own music, switched in place without restarting the engine), seamless in-place Apply, an output device picker with automatic re-apply after a USB replug, "Move playing apps to AudioLab Equalizer", measurement history for the measured check, output-link verification (rolls back if another filter such as EasyEffects intercepts audio) game auto-switch, and Spotify auto-switch (MPRIS: apply a Spotify-tagged or artist-mapped profile while Spotify plays and restore when it stops). The engine response and checks were validated on the Arctis Nova 7; the remaining steps before EasyEffects is retired are listening checks with game/Discord/Spotify/browser, USB replug and logout/login. See [`docs/linux-pipewire-backend.md`](docs/linux-pipewire-backend.md).
+**Linux (Phase 2 complete, v0.9.0):** a native **PipeWire filter-chain backend** is wired into the Linux UI and runs as a systemd user service (`audiolab-eq.service`), with Apply/Bypass, diagnostics, a measured effect check (1 kHz tone through the engine, PASS/FAIL), tone A/B and Live A/B (your EQ vs flat on your own music, switched in place without restarting the engine), seamless in-place Apply, an output device picker with automatic re-apply after a USB replug, "Move playing apps to AudioLab Equalizer", measurement history for the measured check, output-link verification (rolls back if another filter such as EasyEffects intercepts audio), game auto-switch with focus-first shared rules, and Spotify auto-switch (MPRIS: apply a Spotify-tagged or artist-mapped profile while Spotify plays and restore when it stops). Validated on the Arctis Nova 7: measured response, Live A/B, game/Discord/Spotify/browser listening checks, USB dongle replug and logout/login restart; EasyEffects is retired. See [`docs/linux-pipewire-backend.md`](docs/linux-pipewire-backend.md).
 
 ## What it does
 
@@ -16,6 +16,30 @@ AudioLab is a Windows desktop equalizer for headphones (starting with SteelSerie
 - **Presets / import:** headset presets (including Arctis Nova 7 AutoEQ starting curve) and AutoEQ GraphicEQ.txt / ParametricEQ.txt import.
 - **Verification & diagnostics:** Apply to Equalizer APO, measured PASS/FAIL APO effect check (1 kHz tone + loopback), A/B test, measurement history, diagnostics copy/export, stale-test-profile detection/restore.
 - **Convenience:** profile save/rename/duplicate/delete/revert, JSON export/import, tray quick actions (profiles/presets/bypass/diagnostics/sound settings), Start with Windows option.
+
+## Linux setup (native PipeWire engine)
+
+AudioLab's Linux backend renders profiles as a PipeWire filter-chain engine hosted by the systemd **user** service `audiolab-eq.service` (no root daemon, no EasyEffects). Tested on Fedora 45 KDE (PipeWire 1.6.12). Needs `pipewire`, `wpctl`, `systemctl`, Python 3.11+ and PySide6.
+
+```bash
+git clone https://github.com/CicadaHowls/AudioLab.git ~/Projects/AudioLab
+cd ~/Projects/AudioLab
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+PYTHONPATH=src .venv/bin/python -m audiolab
+```
+
+1. Pick your headset and a profile, then click **Apply to PipeWire**. This starts the engine, makes AudioLab's sink the default and enables `audiolab-eq.service` so the EQ survives logout/login. **Bypass** stops the engine and restores the previous default sink.
+2. Optional desktop entry: create `~/.local/share/applications/audiolab.desktop` with `Type=Application`, `Name=AudioLab`, `Icon=audiolab` and `Exec=env PYTHONPATH=/path/to/AudioLab/src /path/to/AudioLab/.venv/bin/python -m audiolab` (add `StartupWMClass=audiolab`).
+3. KDE Wayland focus bridge for game rules:
+   ```bash
+   bash scripts/install_audiolab_focus_kwin.sh --apply
+   ```
+   This installs and enables the KWin script that feeds the focused window (PID, class, title) to AudioLab's `org.audiolab.Focus` D-Bus service; AudioLab writes the fresh cache to `~/.config/AudioLab/focus.json`.
+4. Verify: `systemctl --user is-active audiolab-eq.service`, `wpctl status | grep audiolab` (default sink is `audiolab.eq_input`, output `audiolab.eq_output` feeds the headset), and AudioLab's **Measure effect (tone)** should report PASS.
+5. CLI: `PYTHONPATH=src .venv/bin/python -m audiolab.integrations.pipewire {status,diagnose,apply,bypass,verify,devices,move-streams}`.
+
+Config lives in `~/.config/AudioLab/` (`profiles.json`, `game_rules.json`, `focus.json`, `pipewire/`). The World of Warships game rule matches the game executable (`WorldOfWarships.exe`, `WorldOfWarships64.exe`), the exact window title `World of Warships` and Wine window classes, with Steam app ID 552990 as a fallback, so it works whether WoWs is launched through Lutris/Wargaming Game Center or Steam.
 
 ## Windows setup
 
@@ -69,7 +93,8 @@ Measurement results are saved to %APPDATA%\AudioLab\measurements.json. If a test
 ## Notes / limits
 
 - **Game profiles** are starting recommendations based on genre/game name/exe (and optional Steam/Epic/Heroic install detection). They are not generated from live game audio.
-- **Auto-switch** matches saved profile executable names against running Windows processes (opt-in). It restores the previous profile when the game closes.
+- **Auto-switch** is opt-in. On Windows it matches saved profile executable names against running processes and restores the previous profile when the game closes. On Linux game rules match the focused window (title/WM class) and/or running executable/Steam app ID, with priority: focused game > Spotify playing > background game > base profile.
 - **Personalize** creates a preference-based starting curve; it is not a hearing test or audiogram.
-- Settings/profiles are stored in %APPDATA%\AudioLab\profiles.json.
+- Settings/profiles are stored in %APPDATA%\AudioLab\profiles.json on Windows and `~/.config/AudioLab/` on Linux.
 - Native APO/driver engine is future work (v2 track).
+- Linux engine limits: stereo only (2 channels, FL/FR); tone A/B and the measured check restart the engine between phases; stream targets are not moved automatically on Apply (use **Move playing apps**); Spotify artist matching is exact and not word/region-aware.

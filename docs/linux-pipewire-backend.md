@@ -1,7 +1,10 @@
 # Linux PipeWire Backend (Phase 2)
 
-**Status:** backend, systemd user service and the Linux UI path are implemented and
-covered by tests; waiting for real-headset validation before EasyEffects is retired.
+**Status:** Phase 2 complete (AudioLab 0.9.0, 2026-12-20). Backend, systemd user
+service and the Linux UI path are implemented and covered by 220 tests; validated
+on the Arctis Nova 7 (measured response, A/B, listening checks with Fortnite/WoWs,
+Discord, Spotify and a browser, USB dongle replug, logout/login restart) and
+EasyEffects is retired.
 **Engine:** PipeWire `libpipewire-module-filter-chain` (no EasyEffects dependency, no root daemon).
 **Code:** [`src/audiolab/integrations/pipewire.py`](../src/audiolab/integrations/pipewire.py),
 [`src/audiolab/services/audio_backend.py`](../src/audiolab/services/audio_backend.py)
@@ -496,18 +499,34 @@ round-trip exactly and loading never triggers auto-apply. Before this the slider
 were whole-dB steps, so a profile with half-dB gains was rounded in the window
 and the rounded values were written back on the next Apply/auto-apply.
 
-## Not in this milestone / next steps
+## Validation completed (2026-12-20)
 
-- **Real-headset validation** on the Arctis Nova 7 (game/Discord/Spotify/browser,
-  bypass, USB hotplug, profile change while playing, logout/login restart),
-  then retiring EasyEffects.
+- Real-headset listening checks on the Arctis Nova 7 passed: Fortnite/WoWs game
+  rules auto-switch with focus, Discord call audio, Spotify playback +
+  auto-switch, and browser audio are clean and audible.
+- Arctis USB dongle unplug/replug auto-recovery and logout/login restart via
+  `audiolab-eq.service` passed.
+- The World of Warships rule was made launcher-safe: it matches the WoWs
+  executables (`WorldOfWarships.exe`, `WorldOfWarships64.exe`,
+  `World_of_Warships.exe`), the exact window title `World of Warships` and Wine
+  window classes, with Steam app ID 552990 / class `steam_app_552990` kept as
+  fallbacks. A browser tab titled "World of Warships wiki - Firefox" and the
+  launcher-only `wgc.exe` do not trigger it.
+- EasyEffects was retired (RPM removed, `~/.config/easyeffects` removed, repo
+  references cleaned) and AudioLab released as **0.9.0**.
+
+## Not in Phase 2 / next steps
+
 - **Tone A/B and the measured check** still restart the engine between quiet
   and loud phases (`verify` also plays the tone once per phase with no
-  crossfade); normal Apply/profile changes update in place when the band layout
-  is unchanged.
+  crossfade); normal Apply/profile changes and Live A/B update in place when the
+  band layout is unchanged.
 - **Spotify genre lookup** (optional plan B on top of MPRIS artist/title:
   map genre → profile through the Spotify Web API using a local config file
-  with the user's own developer app credentials, never stored in the repo).
+  with the user's own developer app credentials, never stored in the repo) —
+  implemented but needs a live check once credentials are saved locally.
 - **Word/region-aware Spotify title matching** is not done; artist matching is
   exact (case/whitespace-insensitive) against Spotify's `xesam:artist` list.
 - **Formats other than stereo** (currently fixed 2-channel `FL FR`).
+- **MOMENTUM 5 Personal calibration** (still flat) and the native self-contained
+  Windows engine (v2 track).

@@ -1,6 +1,6 @@
 ﻿# Changelog
 
-## Unreleased - Linux Phase 2 (native PipeWire engine)
+## 0.9.0 - 2026-12-20 (Linux Phase 2: native PipeWire engine)
 
 ### Added
 - Native PipeWire EQ backend (`audiolab.integrations.pipewire`) for Linux: renders AudioLab profiles (graphic/parametric bands + preamp) as a standalone `libpipewire-module-filter-chain` config, publishes the "AudioLab Equalizer" sink and pins the engine output to the real device. No root daemon, no Equalizer APO, no EasyEffects dependency.
@@ -20,7 +20,8 @@
 - Engine state now stores the full applied profile (`profile_dict`), exposed in `get_pipewire_status()`; A/B restores what the engine is actually running.
 - Backend selector: `AUDIOLAB_BACKEND=apo|pipewire` (default `pipewire` on Linux, `apo` elsewhere).
 - CLI: `python -m audiolab.integrations.pipewire {status,diagnose,render,apply,bypass,poststart,verify,devices,move-streams}`.
-- Tests: 188 (incl. `tests/test_spotify_mpris.py`).
+- Game rules (`game_rules.py`): device-independent shared rules in `~/.config/AudioLab/game_rules.json` with executable, Steam app ID, WM class and window-title matchers, optional per-headset tuned curves, focus-first priority (focused game > Spotify > background game > base profile), migration of legacy game profiles, and a shared rules editor in Personalize. The World of Warships rule matches the game executables (`WorldOfWarships.exe`, `WorldOfWarships64.exe`, `World_of_Warships.exe`), the exact focused window title `World of Warships` and Wine window classes, with Steam app ID 552990 / class `steam_app_552990` as fallbacks — verified for Lutris/Wargaming Game Center and non-game titles (browser tabs, launcher-only `wgc.exe`).
+- Tests: 220 (incl. `tests/test_game_rules.py`, `tests/test_focus_bridge.py`, `tests/test_spotify_mpris.py`).
 
 ### Changed
 - Apply now waits for the engine output to be linked to the target sink before making AudioLab's sink default. If WirePlumber reroutes the output to another filter (for example EasyEffects with "Process all outputs"), Apply fails, rolls back, restores the previous default and explains the interception instead of creating a feedback loop.
@@ -34,8 +35,9 @@
 - Export diagnostics report referenced `os` without importing it.
 
 ### Notes / limits
-- Validated on the Arctis Nova 7: measured tone response matches the analytic filter curve, profile change while playing, bypass/restore, crash recovery (systemd restart restores the default sink and output link), the measured check (24.0 dB loud-vs-quiet difference, PASS) and both A/B modes through the real UI code path. Remaining: listening checks with game/Discord/Spotify/browser, USB replug, logout/login, then EasyEffects retirement.
-- Linux engine is stereo only; profile changes, A/B phases and the measured check restart the engine (brief gap), stream targets are not moved automatically, and the output device is picked at Apply time.
+- Validated on the Arctis Nova 7: measured tone response matches the analytic filter curve, profile change while playing (in place), bypass/restore, crash recovery (systemd restart restores the default sink and output link), the measured check (24.0 dB loud-vs-quiet difference, PASS), both A/B modes through the real UI code path, game-rule auto-switch (Fortnite/WoWs), Discord/Spotify/browser listening checks, USB dongle replug auto-recovery and logout/login restart via `audiolab-eq.service`. EasyEffects is retired.
+- Linux engine limits: stereo only (2 channels FL/FR); normal profile Apply and Live A/B update in place, but tone A/B phases and the measured check restart the engine between quiet/loud phases (brief gap); stream targets are not moved automatically on Apply (use **Move playing apps**), and the output device is picked at Apply time (or via USB replug recovery).
+- Useful follow-ups after 0.9.0: non-stereo/multi-channel formats, restart-free tone A/B and measurement, Spotify genre lookup live validation, MOMENTUM 5 Personal calibration, native Windows engine.
 
 ## 0.8.1 - 2026-12-08 (bridge)
 
