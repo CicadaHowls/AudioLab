@@ -7,6 +7,14 @@ def test_game_types_include_new_categories():
     assert "immersive_fps" in keys
     assert "horror" in keys
     assert "racing_sim" in keys
+    assert "survival_crafting" in keys
+    assert "action_platformer" in keys
+    assert "fighting" in keys
+    assert "rhythm" in keys
+    assert "strategy_sim" in keys
+    assert "mmo_coop" in keys
+    assert "party_social" in keys
+    assert "narrative_puzzle" in keys
 
 
 def test_recommendations_for_requested_games():

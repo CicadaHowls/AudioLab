@@ -1,4 +1,4 @@
-﻿import json
+import json
 import os
 import shutil
 import sys
@@ -13,18 +13,26 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
-    QFrame, QGroupBox, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressDialog,
-    QPushButton, QScrollArea, QSlider, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget,
-    QLineEdit, QFileDialog, QInputDialog)
+    QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
+    QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSlider, QSystemTrayIcon,
+    QTabBar, QVBoxLayout, QWidget, QLineEdit, QFileDialog, QInputDialog)
 from audiolab.models.profile import EqualizerProfile, HEADPHONES, GRAPHIC_FREQUENCIES, PeakingBand
 from audiolab.services.storage import ProfileStore, config_path, load_app_settings, save_app_settings
 from audiolab.services.startup import is_startup_enabled, set_startup_enabled
 from audiolab import __version__
 from audiolab.services.calibration import QUESTIONS, RATING_OPTIONS, make_personal_profile, write_reference_clip, write_test_tone
 from audiolab.services.game_profiles import list_game_types, make_game_profile, recommend_for_executable, recommend_for_game_name
+from audiolab.services.game_rules import (
+    GameRule, GameRuleStore, migrate_legacy_game_profiles, resolve_game_profile,
+    rule_for_query, unique_rule_id,
+)
 from audiolab.services.installed_games import scan_installed_games
 from audiolab.services.presets import list_preset_names, list_presets_for_device, make_preset_profile
-from audiolab.services.game_detection import find_running_game_profile, running_process_names
+from audiolab.services.game_detection import (
+    detect_game, find_running_game_profile, get_focused_window, normalize_executable_name,
+    running_process_names, scan_running_processes,
+)
+from audiolab.services.focus_bridge import start_focus_bridge
 from audiolab.services.spotify_mpris import (
     SpotifyMprisError, get_spotify_playback, select_spotify_profile, split_artists,
 )
@@ -52,6 +60,7 @@ from audiolab.services.measurement_history import (
 from audiolab.services.audio_backend import uses_pipewire
 from audiolab.integrations import pipewire as pipewire_backend
 from audiolab.ui.response_graph import ResponseGraph
+from audiolab.ui.visualizer import VisualizerPage
 
 
 # The 10-band sliders are integer widgets; each step is 0.1 dB so fractional
@@ -74,6 +83,116 @@ def _set_slider_gain(slider, gain: float) -> None:
     slider.blockSignals(True)
     slider.setValue(_gain_to_slider(gain))
     slider.blockSignals(False)
+
+
+def _wrapped_label(text: str = "", *, muted: bool = False, bold: bool = False) -> QLabel:
+    """Word-wrapped label that never forces a wide horizontal scroll area."""
+    label = QLabel(text)
+    label.setWordWrap(True)
+    label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+    styles = []
+    if muted:
+        styles.append("color: #5f6b7a;")
+    if bold:
+        styles.append("font-weight: 600;")
+    if styles:
+        label.setStyleSheet(" ".join(styles))
+    return label
+
+
+def _compact_layout(layout, margins=(12, 8, 12, 8), spacing: int = 6):
+    layout.setContentsMargins(*margins)
+    layout.setSpacing(spacing)
+    return layout
+
+
+class _PageStack(QWidget):
+    """Page container whose size hints, including height-for-width, follow the visible page.
+
+    A plain QStackedWidget reports the largest page's layout height-for-width,
+    which leaves a large blank gap under short pages inside a scroll area.
+    """
+
+    currentChanged = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pages = []
+        self._current = -1
+
+    def addWidget(self, page):
+        page.setParent(self)
+        page.hide()
+        self._pages.append(page)
+        if self._current < 0:
+            self.setCurrentIndex(0)
+        return len(self._pages) - 1
+
+    def count(self):
+        return len(self._pages)
+
+    def widget(self, index):
+        return self._pages[index] if 0 <= index < len(self._pages) else None
+
+    def indexOf(self, page):
+        try:
+            return self._pages.index(page)
+        except ValueError:
+            return -1
+
+    def currentIndex(self):
+        return self._current
+
+    def currentWidget(self):
+        return self.widget(self._current)
+
+    def setCurrentWidget(self, page):
+        self.setCurrentIndex(self.indexOf(page))
+
+    def setCurrentIndex(self, index):
+        if index < 0 or index >= len(self._pages) or index == self._current:
+            return
+        previous = self.currentWidget()
+        if previous is not None:
+            previous.hide()
+        self._current = index
+        current = self._pages[index]
+        current.setGeometry(self.contentsRect())
+        current.show()
+        self.updateGeometry()
+        ancestor = self.parentWidget()
+        while ancestor is not None:
+            if ancestor.layout() is not None:
+                ancestor.layout().invalidate()
+            ancestor.updateGeometry()
+            ancestor = ancestor.parentWidget()
+        self.currentChanged.emit(index)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        current = self.currentWidget()
+        if current is not None:
+            current.setGeometry(self.contentsRect())
+
+    def sizeHint(self):
+        current = self.currentWidget()
+        return current.sizeHint() if current is not None else super().sizeHint()
+
+    def minimumSizeHint(self):
+        current = self.currentWidget()
+        return current.minimumSizeHint() if current is not None else super().minimumSizeHint()
+
+    def hasHeightForWidth(self):
+        current = self.currentWidget()
+        return current.hasHeightForWidth() if current is not None else False
+
+    def heightForWidth(self, width):
+        current = self.currentWidget()
+        if current is None:
+            return 0
+        if current.hasHeightForWidth():
+            return current.heightForWidth(width)
+        return current.sizeHint().height()
 
 
 class _ApoMeasurementWorker(QThread):
@@ -128,6 +247,40 @@ class AudioLabWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("AudioLab Equalizer")
+        self.setStyleSheet("""
+            QGroupBox {
+                font-weight: 600;
+                border: 1px solid #d8dee8;
+                border-radius: 8px;
+                margin-top: 10px;
+                padding: 8px 10px 8px 10px;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                subcontrol-position: top left;
+                left: 10px;
+                padding: 0 4px;
+            }
+            QPushButton { padding: 5px 10px; }
+            QPushButton#navButton {
+                background: transparent;
+                border: none;
+                border-bottom: 2px solid transparent;
+                border-radius: 0;
+                padding: 6px 10px;
+                font-weight: 600;
+                color: #4a5568;
+            }
+            QPushButton#navButton:hover { background: #eef3fa; color: #1f4e79; }
+            QPushButton#navButton:checked { color: #0b65c2; border-bottom: 2px solid #0b65c2; }
+            QComboBox, QLineEdit, QDoubleSpinBox { padding: 3px 6px; min-height: 22px; }
+            QCheckBox { spacing: 6px; }
+            QFrame#questionCard {
+                background: #f7f9fc;
+                border: 1px solid #e1e6ee;
+                border-radius: 6px;
+            }
+        """)
         self._fit_to_screen()
         # Windows drives Equalizer APO; Linux drives the native PipeWire
         # filter-chain engine (systemd user service when available).
@@ -136,11 +289,17 @@ class AudioLabWindow(QMainWindow):
         self._last_pipewire_status: dict | None = None
         self.store = ProfileStore()
         self.profiles = self.store.load()
+        self.rule_store = GameRuleStore()
+        self.game_rules = self.rule_store.load()
+        self._migrate_legacy_game_rules()
         self.settings = load_app_settings()
+        self.focus_bridge = start_focus_bridge()
         self.tone_dir = config_path().parent / "cache"
         self.tone_dir.mkdir(parents=True, exist_ok=True)
         self._return_profile = None
         self._active_game_profile = None
+        self._active_game_rule = None
+        self._active_game_focused = False
         self._spotify_return_profile = None
         self._active_spotify_profile = None
         self.audio_output = QAudioOutput(self)
@@ -181,37 +340,60 @@ class AudioLabWindow(QMainWindow):
         self.profile_choice = QComboBox()
         self._refresh_profile_choices(self.profile.name)
         self.profile_choice.currentIndexChanged.connect(self._profile_changed)
-        self.stack = QStackedWidget()
+        self.stack = _PageStack()
         self.stack.addWidget(self._simple_page())
         self.stack.addWidget(self._advanced_page())
         self.stack.addWidget(self._tools_page())
         self.stack.addWidget(self._troubleshooting_page())
+        self.stack.addWidget(self._visualizer_page())
         root = QWidget()
-        layout = QVBoxLayout(root)
-        layout.setSpacing(10)
+        layout = _compact_layout(QVBoxLayout(root), (8, 10, 8, 10), 6)
 
         top = QHBoxLayout()
+        top.setSpacing(10)
         identity = QVBoxLayout()
+        identity.setSpacing(2)
         title = QLabel("AudioLab")
         title.setStyleSheet("font-size: 22px; font-weight: 700;")
         subtitle = QLabel("System-wide EQ (PipeWire)" if self._pipewire else "System-wide EQ (Equalizer APO bridge)")
-        subtitle.setStyleSheet("color: #555;")
+        subtitle.setStyleSheet("color: #5f6b7a;")
         identity.addWidget(title)
         identity.addWidget(subtitle)
         top.addLayout(identity, 1)
-        nav = [("EQ", 0), ("Advanced EQ", 1), ("Personalize", 2), ("Troubleshooting", 3)]
-        for text, index in nav:
-            button = QPushButton(text)
-            button.clicked.connect(lambda checked=False, i=index: self.stack.setCurrentIndex(i))
-            top.addWidget(button)
+        backend_badge = QLabel("PipeWire" if self._pipewire else "Equalizer APO")
+        backend_badge.setStyleSheet(
+            "padding: 3px 9px; border-radius: 10px; background: #eef3fa; color: #35506f; font-weight: 600;")
+        top.addWidget(backend_badge, 0, Qt.AlignTop)
         layout.addLayout(top)
 
+        nav_row = QHBoxLayout()
+        nav_row.setSpacing(2)
+        self.nav_buttons = []
+        for text, index in (("EQ", 0), ("Advanced EQ", 1), ("Personalize", 2),
+                            ("Troubleshooting", 3), ("Visualizer", 4)):
+            button = QPushButton(text)
+            button.setObjectName("navButton")
+            button.setCheckable(True)
+            button.clicked.connect(lambda checked=False, i=index: self.stack.setCurrentIndex(i))
+            nav_row.addWidget(button)
+            self.nav_buttons.append((button, index))
+        nav_row.addStretch(1)
+        layout.addLayout(nav_row)
+        self.stack.currentChanged.connect(self._sync_nav_buttons)
+        self._sync_nav_buttons()
+
         setup = QGroupBox("Setup")
-        setup_layout = QFormLayout(setup)
+        setup_layout = _compact_layout(QGridLayout(setup), (12, 10, 12, 8), 6)
         self.device.setToolTip("Which headset/profile family you are editing.")
-        setup_layout.addRow("Headset", self.device)
+        setup_layout.addWidget(QLabel("Headset"), 0, 0)
+        setup_layout.addWidget(self.device, 0, 1)
+        setup_layout.addWidget(QLabel("Profile"), 0, 2)
+        setup_layout.addWidget(self.profile_choice, 0, 3)
+        setup_layout.setColumnStretch(1, 1)
+        setup_layout.setColumnStretch(3, 2)
         profile_row = QHBoxLayout()
-        profile_row.addWidget(self.profile_choice, 1)
+        profile_row.setSpacing(6)
+        profile_row.addStretch(1)
         for label, tip, handler in (
             ("New", "Create a new empty profile for this headset.", self.new_profile),
             ("Rename", "Rename the selected profile.", self.rename_profile),
@@ -222,17 +404,19 @@ class AudioLabWindow(QMainWindow):
             button.setToolTip(tip)
             button.clicked.connect(handler)
             profile_row.addWidget(button)
-        setup_layout.addRow("Profile", profile_row)
+        setup_layout.addLayout(profile_row, 1, 1, 1, 3)
         layout.addWidget(setup)
 
         status_box = QGroupBox("Status")
-        status_layout = QVBoxLayout(status_box)
+        status_layout = _compact_layout(QVBoxLayout(status_box), (8, 8, 8, 8), 6)
         self.apo_status = QLabel()
         self.apo_status.setWordWrap(True)
-        self.apo_status.setStyleSheet("padding: 8px 10px; border-radius: 6px;")
+        self.apo_status.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        self.apo_status.setStyleSheet("padding: 6px 8px; border-radius: 4px;")
         status_layout.addWidget(self.apo_status)
 
         status_actions = QHBoxLayout()
+        status_actions.setSpacing(4)
         apply_apo = QPushButton(f"Apply to {self._backend_name}")
         apply_apo.setToolTip(
             "Start the PipeWire EQ engine with the current profile now." if self._pipewire
@@ -273,7 +457,7 @@ class AudioLabWindow(QMainWindow):
         layout.addWidget(status_box)
 
         options = QGroupBox("Options")
-        options_row = QHBoxLayout(options)
+        options_row = _compact_layout(QHBoxLayout(options), (8, 8, 8, 8), 8)
         self.auto_apply_apo = QCheckBox("Auto-apply changes")
         self.auto_apply_apo.setToolTip(
             "After changes, automatically re-apply the profile to the PipeWire EQ engine (debounced)." if self._pipewire
@@ -282,8 +466,10 @@ class AudioLabWindow(QMainWindow):
         self.auto_apply_apo.toggled.connect(self._auto_apply_apo_changed)
         self.auto_game_switch = QCheckBox("Auto-switch game EQ")
         self.auto_game_switch.setToolTip(
-            "Match saved profiles to running game executable names and apply them through the PipeWire EQ engine." if self._pipewire
-            else "Match saved profiles to running game executable names and apply them through Equalizer APO.")
+            "Apply shared game rules when a matching game window is focused (or a game process is running "
+            "in the background) through the PipeWire EQ engine; focused game > Spotify > background game."
+            if self._pipewire
+            else "Apply shared game rules when a matching game process is running through Equalizer APO.")
         self.auto_game_switch.setChecked(bool(self.settings.get("auto_switch_game_profiles", False)))
         self.auto_game_switch.toggled.connect(self._auto_game_switch_changed)
         self.auto_spotify_switch = QCheckBox("Auto-switch EQ for Spotify")
@@ -314,24 +500,27 @@ class AudioLabWindow(QMainWindow):
         options_row.addStretch(1)
         layout.addWidget(options)
 
-        self.game_status = QLabel("Automatic game switching is off.")
-        self.game_status.setStyleSheet("color:#555; padding-left:2px;")
-        layout.addWidget(self.game_status)
+        automation = QFrame()
+        automation_layout = _compact_layout(QVBoxLayout(automation), (4, 0, 4, 0), 2)
+        self.game_status = _wrapped_label("Automatic game switching is off.", muted=True)
+        self.game_status.setStyleSheet("color: #5f6b7a; font-size: 12px;")
+        automation_layout.addWidget(self.game_status)
 
-        self.game_profiles_status = QLabel("")
-        self.game_profiles_status.setWordWrap(True)
-        self.game_profiles_status.setStyleSheet("color:#555; padding-left:2px;")
-        layout.addWidget(self.game_profiles_status)
+        self.game_profiles_status = _wrapped_label("", muted=True)
+        self.game_profiles_status.setStyleSheet("color: #5f6b7a; font-size: 12px;")
+        automation_layout.addWidget(self.game_profiles_status)
+        self._refresh_game_profiles_status()
 
-        self.spotify_status = QLabel("Automatic Spotify switching is off.")
-        self.spotify_status.setWordWrap(True)
-        self.spotify_status.setStyleSheet("color:#555; padding-left:2px;")
+        self.spotify_status = _wrapped_label("Automatic Spotify switching is off.", muted=True)
+        self.spotify_status.setStyleSheet("color: #5f6b7a; font-size: 12px;")
         self.spotify_status.setVisible(self._pipewire)
-        layout.addWidget(self.spotify_status)
+        automation_layout.addWidget(self.spotify_status)
+        layout.addWidget(automation)
 
         layout.addWidget(self.stack, 1)
 
         actions = QHBoxLayout()
+        actions.setSpacing(4)
         save = QPushButton("Save profile")
         save.clicked.connect(self.save_profile)
         revert = QPushButton("Revert unsaved changes")
@@ -397,6 +586,34 @@ class AudioLabWindow(QMainWindow):
             self._sync_editor_with_engine()
         QTimer.singleShot(1200, self._check_stale_measurement)
 
+    def _sync_nav_buttons(self, _index=None):
+        if not hasattr(self, "nav_buttons"):
+            return
+        current = self.stack.currentIndex()
+        for button, index in self.nav_buttons:
+            button.blockSignals(True)
+            button.setChecked(index == current)
+            button.blockSignals(False)
+
+    def _migrate_legacy_game_rules(self):
+        """One-time move of saved per-headset game profiles into shared rules."""
+        rules, remaining, migrated = migrate_legacy_game_profiles(self.profiles, self.game_rules)
+        if not migrated:
+            return
+        try:
+            backup = self.store.path.with_name("profiles-pre-game-rules.json")
+            if self.store.path.exists() and not backup.exists():
+                shutil.copy2(self.store.path, backup)
+        except OSError:
+            pass
+        self.profiles = remaining
+        self.game_rules = rules
+        try:
+            self.store.save(self.profiles)
+            self.rule_store.save(self.game_rules)
+        except OSError:
+            pass
+
     def _current_profile(self):
         device_id = self.device.currentData() if hasattr(self, "device") else HEADPHONES[0].id
         return next((p for p in self.profiles if p.device_id == device_id), EqualizerProfile("Default", device_id))
@@ -404,6 +621,8 @@ class AudioLabWindow(QMainWindow):
     def _device_changed(self, _index):
         self._return_profile = None
         self._active_game_profile = None
+        self._active_game_rule = None
+        self._active_game_focused = False
         self._spotify_return_profile = None
         self._active_spotify_profile = None
         self._bypass_restore_profile = None
@@ -414,8 +633,48 @@ class AudioLabWindow(QMainWindow):
         if hasattr(self, "preset_pick"):
             self._refresh_preset_choices()
         self._load_profile_into_ui(self.profile)
+        self._sync_pipewire_output_to_device(self.device.currentData())
         if hasattr(self, "game_timer") and self.game_timer.isActive():
             self._poll_game_profiles()
+
+    def _matching_output_device(self, device_id: str | None) -> dict | None:
+        headphone = next((h for h in HEADPHONES if h.id == device_id), None)
+        if headphone is None:
+            return None
+        try:
+            devices = pipewire_backend.list_output_devices()
+        except Exception:
+            return None
+        for device in devices or []:
+            if not isinstance(device, dict) or not device.get("name"):
+                continue
+            if headphone.output_matches(str(device.get("description") or ""), str(device["name"])):
+                return device
+        return None
+
+    def _sync_pipewire_output_to_device(self, device_id: str | None):
+        """Point AudioLab's output at the sink that belongs to the selected headset."""
+        if not self._pipewire:
+            return
+        device = self._matching_output_device(device_id)
+        if device is None:
+            name = next((h.name for h in HEADPHONES if h.id == device_id), str(device_id))
+            self._refresh_pipewire_status(
+                f"No output device found for {name} - connect it, then click Apply")
+            return
+        sink = str(device["name"])
+        label = str(device.get("description") or sink)
+        self._pw_user_target = sink
+        self._pw_device_signature = None
+        status = self._last_pipewire_status or {}
+        if status.get("running"):
+            if hasattr(self, "_cancel_ab_test_for_user_action"):
+                self._cancel_ab_test_for_user_action()
+            self._apply_pipewire(
+                announce=False, profile=self.profile, target_sink=sink,
+                message=f"Output switched to {label}")
+        else:
+            self._refresh_pipewire_status(f"Output device set to {label} - click Apply to use it")
 
     def _refresh_profile_choices(self, selected_name):
         self.profile_choice.blockSignals(True)
@@ -491,8 +750,8 @@ class AudioLabWindow(QMainWindow):
             self.resize(900, 650)
             return
         available = screen.availableGeometry()
-        width = max(480, min(900, available.width() - 60))
-        height = max(360, min(650, available.height() - 60))
+        width = max(520, min(1040, available.width() - 80))
+        height = max(420, min(780, available.height() - 80))
         self.resize(width, height)
         self.setMinimumSize(min(560, width), min(420, height))
 
@@ -519,11 +778,13 @@ class AudioLabWindow(QMainWindow):
 
     def _troubleshooting_page(self):
         page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.addWidget(QLabel(
+        layout = _compact_layout(QVBoxLayout(page), (0, 4, 0, 0), 8)
+        layout.addWidget(_wrapped_label(
             "Use these tools when AudioLab looks connected but you cannot hear a difference, "
             + ("or when PipeWire is sending audio to a different output device." if self._pipewire
-               else "or when Windows is using a different output device.")))
+               else "or when Windows is using a different output device."),
+            muted=True,
+        ))
 
         if self._pipewire:
             # APO device patterns do not exist on Linux; show the PipeWire
@@ -531,11 +792,14 @@ class AudioLabWindow(QMainWindow):
             layout.addWidget(self._pipewire_engine_box())
         else:
             target_box = QGroupBox("Output device targeting")
-            target_layout = QVBoxLayout(target_box)
-            target_layout.addWidget(QLabel(
+            target_layout = _compact_layout(QVBoxLayout(target_box), (12, 8, 12, 8), 6)
+            target_layout.addWidget(_wrapped_label(
                 "AudioLab writes its EQ for a specific APO device pattern. Pick the actual Windows output "
-                "you listen to. Leave blank only when you intentionally want the headset default pattern."))
+                "you listen to. Leave blank only when you intentionally want the headset default pattern.",
+                muted=True,
+            ))
             target_row = QHBoxLayout()
+            target_row.setSpacing(6)
             target_row.addWidget(QLabel("APO target device pattern"))
             self.apo_target_pattern = QLineEdit()
             self.apo_target_pattern.setPlaceholderText("Blank = headset default. Pick the actual output device for best accuracy.")
@@ -544,8 +808,9 @@ class AudioLabWindow(QMainWindow):
             target_row.addWidget(self.apo_target_pattern, 2)
             target_layout.addLayout(target_row)
             pick_row = QHBoxLayout()
+            pick_row.setSpacing(6)
             self.apo_device_pick = QComboBox()
-            self.apo_device_pick.setMinimumWidth(260)
+            self.apo_device_pick.setMinimumWidth(200)
             self.apo_device_pick.currentIndexChanged.connect(self._apo_device_pick_changed)
             refresh_devices = QPushButton("Refresh devices")
             refresh_devices.clicked.connect(self._refresh_apo_devices)
@@ -559,8 +824,10 @@ class AudioLabWindow(QMainWindow):
             layout.addWidget(target_box)
 
         verify_box = QGroupBox("Verify / diagnostics")
-        verify_layout = QVBoxLayout(verify_box)
-        verify_actions = QHBoxLayout()
+        verify_layout = _compact_layout(QVBoxLayout(verify_box), (12, 8, 12, 8), 6)
+        verify_actions = QGridLayout()
+        verify_actions.setHorizontalSpacing(6)
+        verify_actions.setVerticalSpacing(6)
         if self._pipewire:
             measure_item = (
                 "Measure effect (tone)",
@@ -584,30 +851,31 @@ class AudioLabWindow(QMainWindow):
             ("Export diagnostics report...", "Save diagnostics + status + recent measurements as a JSON report.", self._export_diagnostics_report),
             ("Refresh status", f"Refresh {self._backend_name} status and device information.", lambda: self._refresh_apo_status()),
         ]
-        for text, tip, handler in verify_items:
+        for position, (text, tip, handler) in enumerate(verify_items):
             button = QPushButton(text)
             button.setToolTip(tip)
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             button.clicked.connect(handler)
-            verify_actions.addWidget(button)
+            verify_actions.addWidget(button, position // 2, position % 2)
             if text == "A/B test sound (obvious)":
                 self.ab_test_btn = button
             if text.startswith("Measure "):
                 self.measure_btn_trouble = button
             if text == "Measurement history":
                 self.history_btn = button
-        verify_actions.addStretch(1)
+        verify_actions.setColumnStretch(0, 1)
+        verify_actions.setColumnStretch(1, 1)
         if hasattr(self, '_measure_buttons') and hasattr(self, "measure_btn_trouble"):
             self._measure_buttons.append(self.measure_btn_trouble)
         verify_layout.addLayout(verify_actions)
-        self.ab_test_label = QLabel("")
-        self.ab_test_label.setWordWrap(True)
-        self.ab_test_label.setStyleSheet("color:#8a2b00; font-weight:600;")
+        self.ab_test_label = _wrapped_label("")
+        self.ab_test_label.setStyleSheet("color: #8a2b00; font-weight: 600;")
         verify_layout.addWidget(self.ab_test_label)
         layout.addWidget(verify_box)
 
         if not self._pipewire:
             config_box = QGroupBox("Equalizer APO files")
-            config_layout = QHBoxLayout(config_box)
+            config_layout = _compact_layout(QHBoxLayout(config_box), (12, 8, 12, 8), 6)
             open_config = QPushButton("Open APO config")
             open_config.clicked.connect(self._open_apo_config)
             open_editor = QPushButton("Open APO Editor")
@@ -618,14 +886,12 @@ class AudioLabWindow(QMainWindow):
             layout.addWidget(config_box)
 
         details_box = QGroupBox("Status details")
-        details_layout = QVBoxLayout(details_box)
-        self.troubleshoot_status = QLabel("")
-        self.troubleshoot_status.setWordWrap(True)
-        self.troubleshoot_status.setStyleSheet("color:#555;")
+        details_layout = _compact_layout(QVBoxLayout(details_box), (12, 8, 12, 8), 6)
+        self.troubleshoot_status = _wrapped_label("", muted=True)
         details_layout.addWidget(self.troubleshoot_status)
         self.diag_details = QPlainTextEdit()
         self.diag_details.setReadOnly(True)
-        self.diag_details.setMinimumHeight(180)
+        self.diag_details.setMinimumHeight(190)
         self.diag_details.setPlaceholderText(
             "Click 'Check audio is affected' for connection checks, or 'Measure effect (tone)' to play a 1 kHz "
             "tone and get a measured PASS/FAIL. The latest result is also shown in the Status box at the top.")
@@ -636,15 +902,17 @@ class AudioLabWindow(QMainWindow):
 
     def _pipewire_engine_box(self) -> QGroupBox:
         box = QGroupBox("AudioLab PipeWire engine")
-        box_layout = QVBoxLayout(box)
-        info = QLabel(
+        box_layout = _compact_layout(QVBoxLayout(box), (12, 8, 12, 8), 6)
+        info = _wrapped_label(
             "AudioLab runs its EQ as a PipeWire filter-chain engine inside a systemd user service "
             f"({pipewire_backend.ENGINE_UNIT_NAME}). Applying a profile makes 'AudioLab Equalizer' "
             f"({pipewire_backend.ENGINE_INPUT_NODE}) the default output; Bypass EQ stops the engine, "
-            "disables the service, and returns audio straight to your device.")
-        info.setWordWrap(True)
+            "disables the service, and returns audio straight to your device.",
+            muted=True,
+        )
         box_layout.addWidget(info)
         device_row = QHBoxLayout()
+        device_row.setSpacing(6)
         device_row.addWidget(QLabel("Output device:"))
         self.pw_output_combo = QComboBox()
         self.pw_output_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
@@ -659,11 +927,12 @@ class AudioLabWindow(QMainWindow):
         device_row.addWidget(self.pw_output_combo, 1)
         device_row.addWidget(self.pw_output_refresh)
         box_layout.addLayout(device_row)
-        self.pw_paths_label = QLabel("")
-        self.pw_paths_label.setWordWrap(True)
+        self.pw_paths_label = _wrapped_label("")
         self.pw_paths_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         box_layout.addWidget(self.pw_paths_label)
-        row = QHBoxLayout()
+        row = QGridLayout()
+        row.setHorizontalSpacing(6)
+        row.setVerticalSpacing(6)
         open_folder = QPushButton("Open engine folder")
         open_folder.setToolTip("Open the folder with the generated filter-chain config, state and engine log.")
         open_folder.clicked.connect(self._open_engine_folder)
@@ -674,18 +943,20 @@ class AudioLabWindow(QMainWindow):
             "Re-route apps that are still playing to another output device (for example an old Easy Effects "
             "sink or HDMI) so they go through AudioLab's Equalizer sink.")
         move_apps.clicked.connect(self._move_streams_to_audiolab)
-        row.addWidget(open_folder)
-        row.addWidget(reapply)
-        row.addWidget(move_apps)
-        row.addStretch(1)
+        row.addWidget(open_folder, 0, 0)
+        row.addWidget(reapply, 0, 1)
+        row.addWidget(move_apps, 1, 0, 1, 2)
+        row.setColumnStretch(0, 1)
+        row.setColumnStretch(1, 1)
         box_layout.addLayout(row)
 
         spotify_box = QGroupBox("Spotify auto-switch profile tags")
-        spotify_layout = QVBoxLayout(spotify_box)
-        spotify_hint = QLabel(
+        spotify_layout = _compact_layout(QVBoxLayout(spotify_box), (12, 8, 12, 8), 6)
+        spotify_hint = _wrapped_label(
             "While Spotify plays, the profile tagged below is applied automatically; an artist match wins "
-            "over the plain Spotify tag. Tags belong to the current profile - click Save profile after changing them.")
-        spotify_hint.setWordWrap(True)
+            "over the plain Spotify tag. Tags belong to the current profile - click Save profile after changing them.",
+            muted=True,
+        )
         spotify_layout.addWidget(spotify_hint)
         self.spotify_profile_check = QCheckBox("Use the current EQ profile while Spotify plays")
         self.spotify_profile_check.toggled.connect(self._spotify_tag_changed)
@@ -749,7 +1020,10 @@ class AudioLabWindow(QMainWindow):
         names = [str(d["name"]) for d in devices]
         running = bool(status.get("running"))
         target = status.get("target_sink") if running else None
-        if not target and self._pw_user_target in names:
+        if not target and self._pw_user_target:
+            # Keep showing the previously chosen target even if it is
+            # disconnected; never silently fall back to whichever sink is first
+            # in PipeWire's list (that could apply EQ to the wrong device).
             target = self._pw_user_target
         if not target:
             target = next((str(d["name"]) for d in devices if d.get("is_default")), None)
@@ -874,6 +1148,8 @@ class AudioLabWindow(QMainWindow):
             self.bypass_btn.setText("Bypass EQ")
         self._return_profile = None
         self._active_game_profile = None
+        self._active_game_rule = None
+        self._active_game_focused = False
         self._spotify_return_profile = None
         self._active_spotify_profile = None
         if hasattr(self, "preset_pick"):
@@ -1028,6 +1304,8 @@ class AudioLabWindow(QMainWindow):
             self._show_from_tray()
 
     def closeEvent(self, event):
+        if hasattr(self, "visualizer_page"):
+            self.visualizer_page.shutdown()
         if hasattr(self, "tray") and self.tray is not None and self.tray.isVisible():
             self.hide()
             self.tray.showMessage("AudioLab", "AudioLab is still running in the system tray.",
@@ -2357,15 +2635,33 @@ class AudioLabWindow(QMainWindow):
         else:
             self.game_status.setText("Native bridge export disabled.")
 
+    def _game_rules_present(self) -> bool:
+        return any(getattr(rule, "has_matchers", lambda: True)() for rule in self.game_rules)
+
+    def _return_base_profile(self, device_id):
+        current = self.profile
+        if (current.device_id == device_id
+                and current.source not in {"game_auto", "game_template", "bypass"}
+                and not getattr(current, "spotify_profile", False)
+                and not getattr(current, "spotify_artists", None)):
+            return current
+        return next(
+            (p for p in self.profiles
+             if p.device_id == device_id
+             and p.source not in {"game_auto", "game_template", "bypass"}
+             and not getattr(p, "spotify_profile", False)
+             and not getattr(p, "spotify_artists", None)),
+            EqualizerProfile("Default", device_id))
+
     def _auto_game_switch_changed(self, enabled):
-        if enabled and not any(
+        if enabled and not self._game_rules_present() and not any(
             p.game_executable.strip() and p.device_id == self.device.currentData()
             for p in self.profiles
         ):
             QMessageBox.information(
-                self, "Save a game profile first",
-                "Create a game profile, enter its executable name (for example, Game.exe), "
-                "and save it before enabling automatic switching.")
+                self, "Create a game rule first",
+                "Create a game rule in Personalize with at least one executable, Steam app ID, "
+                "window class or title pattern before enabling automatic switching.")
             self.auto_game_switch.blockSignals(True)
             self.auto_game_switch.setChecked(False)
             self.auto_game_switch.blockSignals(False)
@@ -2373,9 +2669,9 @@ class AudioLabWindow(QMainWindow):
         if enabled:
             answer = QMessageBox.question(
                 self, "Enable automatic game EQ?",
-                f"AudioLab will detect saved game executables and update {self._backend_name} "
-                "for the selected headset when one is running, then restore the previous "
-                "profile when it closes. Continue?",
+                f"AudioLab will watch the focused window and running processes, apply matching "
+                f"game rules through {self._backend_name} for the selected headset, and restore "
+                "the previous profile when the game is no longer active. Continue?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if answer != QMessageBox.Yes:
                 self.auto_game_switch.blockSignals(True)
@@ -2383,12 +2679,14 @@ class AudioLabWindow(QMainWindow):
                 self.auto_game_switch.blockSignals(False)
                 return
             self.game_timer.start()
-            self.game_status.setText("Watching for saved game profiles...")
+            self.game_status.setText("Watching for game rules...")
         else:
             self.game_timer.stop()
             if self._active_game_profile is not None and self._return_profile is not None:
                 self._activate_profile(self._return_profile, apply_to_apo=True)
             self._active_game_profile = None
+            self._active_game_rule = None
+            self._active_game_focused = False
             self._return_profile = None
             self.game_status.setText("Automatic game switching is off.")
         self.settings = load_app_settings()
@@ -2396,6 +2694,102 @@ class AudioLabWindow(QMainWindow):
         save_app_settings(self.settings)
         if enabled:
             self._poll_game_profiles()
+
+    def _clear_active_game(self):
+        self._return_profile = None
+        self._active_game_profile = None
+        self._active_game_rule = None
+        self._active_game_focused = False
+
+    def _clear_active_spotify(self):
+        self._spotify_return_profile = None
+        self._active_spotify_profile = None
+
+    def _resolve_auto_context(self, *, include_games=True, include_spotify=True):
+        """Resolve the highest-priority automatic EQ context.
+
+        Priority: focused game rule > Spotify playing > background game or
+        legacy game profile > base profile. Resolution has no side effects so
+        the game and Spotify timers can both act on the same answer.
+        """
+        device_id = self.device.currentData()
+        ctx = {
+            "device_id": device_id,
+            "focused_rule": None,
+            "background_rule": None,
+            "legacy_match": None,
+            "process_error": None,
+            "detection_error": None,
+            "spotify_checked": False,
+            "spotify_playback": None,
+            "spotify_match": None,
+            "spotify_error": None,
+            "winner": "base",
+            "target_rule": None,
+            "target_profile": None,
+            "target_focused": False,
+        }
+        if include_games:
+            process_names = None
+            try:
+                process_names = running_process_names()
+            except (OSError, RuntimeError) as error:
+                ctx["process_error"] = error
+            if process_names is not None:
+                if self._game_rules_present():
+                    try:
+                        detection = detect_game(
+                            self.game_rules, scan_running_processes(), get_focused_window())
+                    except Exception as error:  # never let detection crash the UI
+                        ctx["detection_error"] = error
+                    else:
+                        ctx["focused_rule"] = detection.focused_rule
+                        ctx["background_rule"] = detection.background_rule
+                ctx["legacy_match"] = find_running_game_profile(
+                    self.profiles, process_names, device_id=device_id)
+        if include_spotify and self._pipewire and self.auto_spotify_switch.isChecked():
+            ctx["spotify_checked"] = True
+            try:
+                ctx["spotify_playback"] = get_spotify_playback()
+            except SpotifyMprisError as error:
+                ctx["spotify_error"] = error
+            else:
+                ctx["spotify_match"] = select_spotify_profile(
+                    self.profiles, ctx["spotify_playback"], device_id=device_id)
+
+        focused_rule = ctx["focused_rule"]
+        if focused_rule is not None:
+            ctx.update(winner="focused_game", target_rule=focused_rule,
+                       target_focused=True)
+        elif (self._active_game_profile is not None and self._active_game_focused
+              and not self._game_rules_present()):
+            # Legacy game profiles have no shared rule focus matching; keep an
+            # already-focused selection focused until game switching is changed.
+            ctx.update(winner="focused_game", target_rule=self._active_game_rule,
+                       target_profile=self._active_game_profile,
+                       target_focused=True)
+        elif ctx["spotify_match"] is not None:
+            ctx["winner"] = "spotify"
+        elif ctx["background_rule"] is not None:
+            ctx.update(winner="game", target_rule=ctx["background_rule"])
+        elif ctx["legacy_match"] is not None:
+            ctx.update(winner="game", target_profile=ctx["legacy_match"])
+        return ctx
+
+    def _game_target_active(self, target_profile, target_rule, target_focused) -> bool:
+        if target_rule is not None:
+            same = self._active_game_rule is target_rule
+        else:
+            same = self._active_game_rule is None and self._active_game_profile == target_profile
+        if not same or self._active_game_focused != target_focused:
+            return False
+        if self._pipewire:
+            status = self._last_pipewire_status or {}
+            if status.get("running") and status.get("profile") != target_profile.name:
+                return False
+            if self._active_spotify_profile is not None and not target_focused:
+                return False
+        return True
 
     def _poll_game_profiles(self):
         if not self.auto_game_switch.isChecked():
@@ -2406,40 +2800,83 @@ class AudioLabWindow(QMainWindow):
             self.game_status.setText("Automatic game switching paused while A/B, measurement, or bypass is active.")
             self._refresh_game_profiles_status()
             return
-        try:
-            process_names = running_process_names()
-        except (OSError, RuntimeError) as error:
-            self.game_status.setText(f"Could not check running games: {error}")
+        ctx = self._resolve_auto_context(
+            include_games=True,
+            include_spotify=bool(self._pipewire and self.auto_spotify_switch.isChecked()))
+        if ctx["process_error"] is not None:
+            self.game_status.setText(f"Could not check running games: {ctx['process_error']}")
             self._refresh_game_profiles_status()
             return
-        matched = find_running_game_profile(
-            self.profiles, process_names, device_id=self.device.currentData())
-        if matched is None:
+        if ctx["detection_error"] is not None:
+            self.game_status.setText(f"Could not check running games: {ctx['detection_error']}")
+            self._refresh_game_profiles_status()
+            return
+
+        device_id = ctx["device_id"]
+        winner = ctx["winner"]
+        if winner == "spotify":
+            had_game = self._active_game_profile is not None
+            if had_game:
+                # A game that lost focus yields to Spotify; clear game
+                # ownership instead of leaving it marked focused.
+                self._clear_active_game()
+                if (ctx["spotify_error"] is None
+                        and (self._last_pipewire_status or {}).get("running")):
+                    self._apply_spotify_context(ctx)
+            self.game_status.setText("Game running in background; Spotify has priority.")
+            self._refresh_game_profiles_status(active=None)
+            return
+
+        if winner in {"focused_game", "game"}:
+            target_rule = ctx["target_rule"]
+            target_focused = ctx["target_focused"]
+            target_profile = ctx["target_profile"]
             if self._active_game_profile is None:
-                self.game_status.setText("No saved game profile is currently running.")
-                self._refresh_game_profiles_status()
+                self._return_profile = (self._spotify_return_profile
+                                        or self._return_base_profile(device_id))
+            elif self._return_profile is None:
+                self._return_profile = self._return_base_profile(device_id)
+            base = self._return_profile or self._return_base_profile(device_id)
+            if target_rule is not None:
+                target_profile = resolve_game_profile(target_rule, base)
+            # A game taking over from Spotify owns the engine now; forget the
+            # Spotify return state so a later pause cannot restore over the game.
+            if self._active_spotify_profile is not None or self._spotify_return_profile is not None:
+                self._clear_active_spotify()
+
+            if self._game_target_active(target_profile, target_rule, target_focused):
+                self._active_game_profile = target_profile
+                self._refresh_game_profiles_status(active=target_profile)
+                if target_profile is not None:
+                    context = "focused" if target_focused else "background"
+                    self.game_status.setText(
+                        f"Active game profile: {target_profile.name} ({context})")
                 return
-            if self._return_profile is not None:
-                self._activate_profile(self._return_profile, apply_to_apo=True)
-            self._active_game_profile = None
-            self._return_profile = None
-            self.game_status.setText("Game closed; restored the previous profile.")
+
+            self._active_game_rule = target_rule
+            self._active_game_focused = target_focused
+            self._active_game_profile = target_profile
+            self._activate_profile(target_profile, apply_to_apo=True)
+            context = "focused" if target_focused else "background"
+            if self._pipewire:
+                self.game_status.setText(
+                    f"Active game profile: {target_profile.name} ({context})")
+            self._refresh_game_profiles_status(active=target_profile)
+            return
+
+        # Base context: restore the profile that was active before the game.
+        if self._active_game_profile is None:
+            self.game_status.setText("No game rule is currently active.")
             self._refresh_game_profiles_status()
             return
-        if matched == self._active_game_profile:
-            self._refresh_game_profiles_status(active=matched)
-            return
-        if self._active_game_profile is None:
-            if self.profile.game_executable:
-                self._return_profile = next(
-                    (p for p in self.profiles
-                     if p.device_id == self.device.currentData() and not p.game_executable),
-                    EqualizerProfile("Default", self.device.currentData()))
-            else:
-                self._return_profile = self.profile
-        self._active_game_profile = matched
-        self._activate_profile(matched, apply_to_apo=True)
-        self._refresh_game_profiles_status(active=matched)
+        previous = self._return_profile
+        self._clear_active_game()
+        if previous is not None:
+            self._activate_profile(previous, apply_to_apo=True)
+            self.game_status.setText("Game closed; restored the previous profile.")
+        else:
+            self.game_status.setText("Game closed.")
+        self._refresh_game_profiles_status()
 
     def _auto_spotify_switch_changed(self, enabled):
         if not self._pipewire:
@@ -2470,8 +2907,7 @@ class AudioLabWindow(QMainWindow):
             if (self._active_spotify_profile is not None and self._spotify_return_profile is not None
                     and self._active_game_profile is None):
                 self._activate_profile(self._spotify_return_profile, apply_to_apo=True, status_target="spotify")
-            self._active_spotify_profile = None
-            self._spotify_return_profile = None
+            self._clear_active_spotify()
             self.spotify_status.setText("Automatic Spotify switching is off.")
 
     def _poll_spotify_profile(self):
@@ -2484,19 +2920,47 @@ class AudioLabWindow(QMainWindow):
             self.spotify_status.setText(
                 "Spotify switching paused while A/B, measurement, bypass or output-device recovery is active.")
             return
-        # Context priority: an active game profile wins over Spotify.
-        if self._active_game_profile is not None:
-            self.spotify_status.setText(
-                f"Spotify switching paused while game profile '{self._active_game_profile.name}' is active.")
-            return
         if not (self._last_pipewire_status or {}).get("running"):
             self.spotify_status.setText("Spotify switching paused while the EQ engine is off.")
             return
-        try:
-            playback = get_spotify_playback()
-        except SpotifyMprisError as error:
-            self.spotify_status.setText(f"Could not read Spotify playback: {error}")
+        ctx = self._resolve_auto_context(
+            include_games=bool(self.auto_game_switch.isChecked()
+                               or (self._active_game_profile is not None
+                                   and self._active_game_focused)),
+            include_spotify=True)
+        self._apply_spotify_context(ctx)
+
+    def _apply_spotify_context(self, ctx):
+        """Apply or restore Spotify state from an already-resolved context."""
+        if ctx["spotify_error"] is not None:
+            self.spotify_status.setText(f"Could not read Spotify playback: {ctx['spotify_error']}")
             return
+        # Context priority: a focused game wins over Spotify; a background
+        # game is lower priority and Spotify may take over while it plays.
+        if ctx["winner"] == "focused_game":
+            game_name = None
+            if ctx["target_rule"] is not None:
+                game_name = ctx["target_rule"].name
+            if ctx["target_profile"] is not None:
+                game_name = ctx["target_profile"].name
+            if self._active_game_profile is not None:
+                game_name = self._active_game_profile.name
+            game_name = game_name or "game"
+            self.spotify_status.setText(
+                f"Spotify switching paused while game profile '{game_name}' is active.")
+            return
+        if ctx["winner"] == "spotify" and self._active_game_profile is not None:
+            # Spotify outranks a background game (including a focused game that
+            # just lost focus): clear game ownership and keep its base profile
+            # as the profile to restore when Spotify stops.
+            game_return = self._return_profile
+            self._clear_active_game()
+            if self._spotify_return_profile is None and game_return is not None:
+                self._spotify_return_profile = game_return
+        if not (self._last_pipewire_status or {}).get("running"):
+            self.spotify_status.setText("Spotify switching paused while the EQ engine is off.")
+            return
+        playback = ctx["spotify_playback"]
         if playback is None:
             playback_text = "Spotify is not running."
         elif playback.playing:
@@ -2505,7 +2969,7 @@ class AudioLabWindow(QMainWindow):
                              else "Spotify is playing.")
         else:
             playback_text = f"Spotify {playback.status.lower()}."
-        matched = select_spotify_profile(self.profiles, playback, device_id=self.device.currentData())
+        matched = ctx["spotify_match"]
         if matched is None:
             if self._active_spotify_profile is None:
                 if playback is not None and playback.playing:
@@ -2529,13 +2993,14 @@ class AudioLabWindow(QMainWindow):
                 self.spotify_status.setText(f"Active Spotify profile: {matched.name} | {playback_text}")
                 return
         if self._active_spotify_profile is None:
-            current = self.profile
-            if getattr(current, "game_executable", "").strip():
-                current = next(
-                    (p for p in self.profiles
-                     if p.device_id == self.device.currentData() and not p.game_executable.strip()
-                     and not getattr(p, "spotify_profile", False) and not getattr(p, "spotify_artists", None)),
-                    EqualizerProfile("Default", self.device.currentData()))
+            if self._spotify_return_profile is not None:
+                current = self._spotify_return_profile
+            else:
+                current = self.profile
+                if (getattr(current, "game_executable", "").strip()
+                        or current.source in {"game_auto", "game_template"}
+                        or current == matched):
+                    current = self._return_base_profile(ctx["device_id"])
             self._spotify_return_profile = current
         self._active_spotify_profile = matched
         self._activate_profile(matched, apply_to_apo=True, status_target="spotify")
@@ -2551,12 +3016,19 @@ class AudioLabWindow(QMainWindow):
         self.profile_choice.blockSignals(True)
         index = next((i for i in range(self.profile_choice.count())
                       if self.profile_choice.itemData(i) == profile), -1)
+        if index < 0:
+            # Startup sync builds the editor profile from engine state, so the
+            # restored profile may be a value copy rather than the dropdown's
+            # object; fall back to matching by name so the dropdown still updates.
+            index = next((i for i in range(self.profile_choice.count())
+                          if self.profile_choice.itemText(i) == profile.name), -1)
         self.profile_choice.blockSignals(False)
         if index >= 0:
             self.profile_choice.setCurrentIndex(index)
         for slider, gain in zip(self.sliders, profile.graphic_gains):
             _set_slider_gain(slider, gain)
         self._sync_slider_labels()
+        self._sync_preamp_control()
         self._reload_band_rows()
         self._sync_spotify_controls()
         if hasattr(self, "apo_target_pattern"):
@@ -2595,25 +3067,98 @@ class AudioLabWindow(QMainWindow):
         if not hasattr(self, "game_profiles_status"):
             return
         device_id = self.device.currentData()
-        games = [p for p in self.profiles if p.device_id == device_id and p.game_executable.strip()]
-        if not games:
-            self.game_profiles_status.setText("Saved game profiles for this headset: none. Create one in Personalize and add a .exe for auto-switch.")
+        rules = [r for r in self.game_rules if r.has_matchers()]
+        legacy = [p for p in self.profiles
+                  if p.device_id == device_id and p.game_executable.strip()]
+        if not rules and not legacy:
+            self.game_profiles_status.setText(
+                "Game rules: none. Create one in Personalize with an executable or Steam app ID; "
+                "rules are shared across headset profiles.")
             return
         active = active or self._active_game_profile
         parts = []
-        for p in games[:6]:
-            marker = "*" if active and p.name == active.name else "-"
+        for rule in rules[:6]:
+            marker = "*" if (self._active_game_rule is rule
+                             or (active is not None and active.name == rule.name)) else "-"
+            curve = "this headset curve" if device_id in rule.device_curves else "layered on Personal"
+            parts.append(f"{marker} {rule.name} [{rule.matcher_summary()}] ({curve})")
+        for p in legacy[:6]:
+            marker = "*" if active is not None and p.name == active.name else "-"
             parts.append(f"{marker} {p.name} [{p.game_executable}]")
-        extra = "" if len(games) <= 6 else f" (+{len(games)-6} more)"
-        prefix = f"Active game profile: {active.name}. " if active else ""
-        self.game_profiles_status.setText(prefix + "Saved game profiles: " + "; ".join(parts) + extra)
+        extra = "" if len(rules) + len(legacy) <= 12 else f" (+{len(rules) + len(legacy) - 12} more)"
+        prefix = ""
+        if active is not None:
+            prefix = f"Active game profile: {active.name}"
+            prefix += " (focused)" if self._active_game_focused else " (background)"
+            prefix += ". "
+        self.game_profiles_status.setText(prefix + "Game rules: " + "; ".join(parts) + extra)
+
+    def _refresh_game_rule_choices(self, selected_id=None):
+        if not hasattr(self, "game_rule_pick"):
+            return
+        current = selected_id or self.game_rule_pick.currentData()
+        self.game_rule_pick.blockSignals(True)
+        self.game_rule_pick.clear()
+        self.game_rule_pick.addItem("New / select a rule...", None)
+        for rule in self.game_rules:
+            self.game_rule_pick.addItem(f"{rule.name} [{rule.matcher_summary()}]", rule.id)
+        index = self.game_rule_pick.findData(current)
+        self.game_rule_pick.setCurrentIndex(index if index >= 0 else 0)
+        self.game_rule_pick.blockSignals(False)
+
+    def _game_rule_selected(self, _index):
+        rule_id = self.game_rule_pick.currentData() if hasattr(self, "game_rule_pick") else None
+        if not rule_id:
+            return
+        rule = next((r for r in self.game_rules if r.id == rule_id), None)
+        if rule is None:
+            return
+        self.game_name.setText(rule.name)
+        self.game_executable.setText(rule.executables[0] if rule.executables else "")
+        self.game_steam_appid.setText(", ".join(rule.steam_appids))
+        idx = self.game_goal.findData(rule.goal)
+        if idx >= 0:
+            self.game_goal.setCurrentIndex(idx)
+        self.game_use_current_curve.setChecked(self.device.currentData() in rule.device_curves)
+        self.game_recommendation.setText(
+            f"Editing rule '{rule.name}' ({rule.matcher_summary()}). "
+            "Change the matchers, goal or curve option, then click 'Create / update game rule'.")
+
+    def _delete_game_rule(self):
+        rule_id = self.game_rule_pick.currentData() if hasattr(self, "game_rule_pick") else None
+        if not rule_id:
+            QMessageBox.information(self, "No rule selected", "Select a saved game rule to delete.")
+            return
+        rule = next((r for r in self.game_rules if r.id == rule_id), None)
+        if rule is None:
+            return
+        answer = QMessageBox.question(
+            self, "Delete game rule?",
+            f"Delete the game rule '{rule.name}' for every headset?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        self.game_rules = [r for r in self.game_rules if r.id != rule_id]
+        self.rule_store.save(self.game_rules)
+        if self._active_game_rule is rule:
+            self._active_game_rule = None
+        self._refresh_game_rule_choices()
+        self._refresh_game_profiles_status()
+        self.game_status.setText(f"Deleted game rule: {rule.name}")
 
     def _simple_page(self):
-        page = QWidget(); layout = QVBoxLayout(page)
-        intro = QLabel("10-band graphic equalizer (+/-12 dB). Adjust sliders, then Save profile. Use Troubleshooting if you don't hear a change.")
-        intro.setWordWrap(True)
+        page = QWidget()
+        layout = _compact_layout(QVBoxLayout(page), (0, 4, 0, 0), 8)
+        intro = _wrapped_label(
+            "10-band graphic equalizer (+/-12 dB). Adjust sliders, then Save profile. "
+            "Use Troubleshooting if you don't hear a change.",
+            muted=True,
+        )
         layout.addWidget(intro)
-        row = QHBoxLayout(); self.sliders = []; self.slider_value_labels = []
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        self.sliders = []
+        self.slider_value_labels = []
         for i, freq in enumerate(GRAPHIC_FREQUENCIES):
             col = QVBoxLayout()
             label = QLabel(f"{freq} Hz"); label.setAlignment(Qt.AlignCenter)
@@ -2627,6 +3172,7 @@ class AudioLabWindow(QMainWindow):
             row.addLayout(col); self.sliders.append(slider); self.slider_value_labels.append(value)
         layout.addLayout(row)
         quick = QHBoxLayout()
+        quick.setSpacing(6)
         for text, delta in (("Bass +1 dB", (1, [0,1,2])), ("Bass -1 dB", (-1, [0,1,2])), ("Treble +1 dB", (1, [7,8,9])), ("Treble -1 dB", (-1, [7,8,9]))):
             b = QPushButton(text)
             b.clicked.connect(lambda checked=False, d=delta[0], idxs=delta[1]: self._nudge_bands(idxs, d))
@@ -2638,6 +3184,7 @@ class AudioLabWindow(QMainWindow):
         layout.addLayout(quick)
 
         preamp_row = QHBoxLayout()
+        preamp_row.setSpacing(6)
         preamp_row.addWidget(QLabel("Output gain (preamp)"))
         self.preamp_spin = QDoubleSpinBox()
         self.preamp_spin.setRange(-24.0, 12.0)
@@ -2658,8 +3205,10 @@ class AudioLabWindow(QMainWindow):
         preamp_row.addStretch(1)
         layout.addLayout(preamp_row)
         warning_row = QHBoxLayout()
+        warning_row.setSpacing(6)
         self.headroom_warning = QLabel("")
         self.headroom_warning.setWordWrap(True)
+        self.headroom_warning.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         self.headroom_warning.setStyleSheet("color: #8a5a00;")
         self.apply_headroom_btn = QPushButton("Apply recommended headroom")
         self.apply_headroom_btn.setToolTip("Set preamp to the suggested headroom value.")
@@ -2770,16 +3319,34 @@ class AudioLabWindow(QMainWindow):
         self._update_headroom_warning()
         self._schedule_auto_apply("Reset to flat")
 
+    def _visualizer_page(self):
+        self.visualizer_page = VisualizerPage(
+            target_sink_getter=self._pw_selected_output,
+            pipewire_enabled=self._pipewire,
+        )
+        return self.visualizer_page
+
     def _advanced_page(self):
-        page = QWidget(); layout = QVBoxLayout(page)
+        page = QWidget()
+        layout = _compact_layout(QVBoxLayout(page), (0, 4, 0, 0), 8)
         layout.addWidget(QLabel("Parametric EQ bands"))
         self.response_graph = ResponseGraph(self.profile)
         layout.addWidget(self.response_graph)
-        self.band_form = QFormLayout(); layout.addLayout(self.band_form)
+        self.band_form = QFormLayout()
+        self.band_form.setHorizontalSpacing(10)
+        self.band_form.setVerticalSpacing(6)
+        layout.addLayout(self.band_form)
         self.band_controls = []
         self._reload_band_rows()
-        add = QPushButton("Add parametric band"); add.clicked.connect(self.add_band); layout.addWidget(add)
-        layout.addWidget(QLabel("Bands are processed by AudioLab's double-precision biquad engine.")); layout.addStretch(1)
+        add = QPushButton("Add parametric band")
+        add.clicked.connect(self.add_band)
+        add_row = QHBoxLayout()
+        add_row.addWidget(add)
+        add_row.addStretch(1)
+        layout.addLayout(add_row)
+        layout.addWidget(_wrapped_label(
+            "Bands are processed by AudioLab's double-precision biquad engine.", muted=True))
+        layout.addStretch(1)
         return page
 
     def _reload_band_rows(self):
@@ -2816,20 +3383,28 @@ class AudioLabWindow(QMainWindow):
         self._schedule_auto_apply("Parametric EQ changed")
 
     def _tools_page(self):
-        page = QWidget(); layout = QVBoxLayout(page)
+        page = QWidget()
+        layout = _compact_layout(QVBoxLayout(page), (0, 0, 0, 0), 6)
+        tabs = QTabBar()
+        tabs.setExpanding(False)
+        tab_stack = _PageStack()
+        tabs.currentChanged.connect(tab_stack.setCurrentIndex)
+        tab_stack.currentChanged.connect(tabs.setCurrentIndex)
 
-        personal = QGroupBox("Personalize EQ (guided listening)")
-        p_layout = QVBoxLayout(personal)
-        help_label = QLabel(
-            "Answer a few listening questions to build a starting EQ. This is not a hearing test.\n\n"
-            "Best way: play a song you know well in Spotify/YouTube/your game at a comfortable volume, then answer below. "
-            "Use 'Play reference sample' if you want a built-in sample. Tone previews are optional and softer than before. "
-            "When you're done, click Create personal profile, then fine-tune with the sliders."
+        # --- Guided personalization tab ---
+        guided = QWidget()
+        g_layout = _compact_layout(QVBoxLayout(guided), (8, 8, 8, 8), 8)
+        help_label = _wrapped_label(
+            "Answer a few listening questions to build a starting EQ. This is not a hearing test.\n"
+            "Best way: play a song you know well in Spotify/YouTube/your game at a comfortable volume, "
+            "then answer below. Use 'Play reference sample' if you want a built-in sample. Tone previews "
+            "are optional and softer than before. When you're done, click Create personal profile, "
+            "then fine-tune with the sliders."
         )
-        help_label.setWordWrap(True)
-        p_layout.addWidget(help_label)
+        g_layout.addWidget(help_label)
 
         sample_row = QHBoxLayout()
+        sample_row.setSpacing(6)
         play_sample = QPushButton("Play reference sample")
         play_sample.setToolTip("Play a gentle built-in audio sample (not your own music). For best results, use your own music instead.")
         play_sample.clicked.connect(self.play_reference_sample)
@@ -2838,38 +3413,41 @@ class AudioLabWindow(QMainWindow):
         sample_row.addWidget(play_sample)
         sample_row.addWidget(stop_sample)
         sample_row.addStretch(1)
-        p_layout.addLayout(sample_row)
+        g_layout.addLayout(sample_row)
 
         self.ratings = []
         for question in QUESTIONS:
-            box = QGroupBox(question.label)
-            row = QVBoxLayout(box)
-            prompt = QLabel(question.prompt)
-            prompt.setWordWrap(True)
-            prompt.setStyleSheet("font-weight: 600;")
-            row.addWidget(prompt)
-            detail = QLabel(question.help_text)
-            detail.setWordWrap(True)
-            detail.setStyleSheet("color: #555;")
-            row.addWidget(detail)
-            controls = QHBoxLayout()
+            card = QFrame()
+            card.setObjectName("questionCard")
+            card_layout = _compact_layout(QHBoxLayout(card), (10, 6, 10, 6), 10)
+            text_col = QVBoxLayout()
+            text_col.setSpacing(1)
+            prompt = _wrapped_label(question.prompt, bold=True)
+            detail = _wrapped_label(question.help_text, muted=True)
+            text_col.addWidget(prompt)
+            text_col.addWidget(detail)
+            card_layout.addLayout(text_col, 1)
+
+            controls = QVBoxLayout()
+            controls.setSpacing(4)
             choice = QComboBox()
             for value, label in RATING_OPTIONS:
                 choice.addItem(label, value)
             choice.setCurrentIndex(5)  # Sounds good (11-level scale)
-            controls.addWidget(QLabel("Your answer:"))
-            controls.addWidget(choice, 1)
+            choice.setMinimumWidth(180)
+            choice.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+            controls.addWidget(choice)
             if question.frequency:
-                preview = QPushButton(f"Preview tone ({question.frequency} Hz)")
+                preview = QPushButton(f"Preview {question.frequency} Hz tone")
                 preview.setToolTip("Optional: play a short, gentle tone for this range. Use your own music when possible.")
                 preview.clicked.connect(lambda checked=False, f=question.frequency: self.play_tone(f, 0.0, seconds=1.4))
                 controls.addWidget(preview)
-            controls.addStretch(1)
-            row.addLayout(controls)
-            p_layout.addWidget(box)
+            card_layout.addLayout(controls, 0)
             self.ratings.append(choice)
+            g_layout.addWidget(card)
 
         action_row = QHBoxLayout()
+        action_row.setSpacing(6)
         make = QPushButton("Create personal profile")
         make.clicked.connect(self.create_personal)
         self.live_ab_btn = QPushButton("Live A/B (your music)")
@@ -2878,32 +3456,82 @@ class AudioLabWindow(QMainWindow):
         action_row.addWidget(make)
         action_row.addWidget(self.live_ab_btn)
         action_row.addStretch(1)
-        p_layout.addLayout(action_row)
-        layout.addWidget(personal)
+        g_layout.addLayout(action_row)
+        g_layout.addStretch(1)
+        tabs.addTab("Guided personalization")
+        tab_stack.addWidget(guided)
 
+        # --- Starter presets tab ---
+        presets_tab = QWidget()
+        pv_layout = _compact_layout(QVBoxLayout(presets_tab), (8, 8, 8, 8), 8)
         presets_box = QGroupBox("Starter presets (not your saved personal profiles)")
-        pr_layout = QHBoxLayout(presets_box)
-        pr_layout.addWidget(QLabel("Load starter preset:"))
+        pr_layout = _compact_layout(QVBoxLayout(presets_box), (12, 10, 12, 8), 6)
+        preset_pick_row = QHBoxLayout()
+        preset_pick_row.setSpacing(6)
+        preset_pick_row.addWidget(QLabel("Load starter preset:"))
         self.preset_pick = QComboBox()
+        self.preset_pick.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.preset_pick.setMinimumContentsLength(12)
+        self.preset_pick.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._refresh_preset_choices()
+        preset_pick_row.addWidget(self.preset_pick, 1)
+        pr_layout.addLayout(preset_pick_row)
+        preset_buttons = QHBoxLayout()
+        preset_buttons.setSpacing(6)
         apply_preset = QPushButton("Load starter preset")
         apply_preset.setToolTip("Loads a starter preset into the editor. It does NOT overwrite your saved profiles until you Save.")
         apply_preset.clicked.connect(self.apply_preset_profile)
         import_preset = QPushButton("Import AutoEQ...")
         import_preset.setToolTip("Import an AutoEQ GraphicEQ.txt or ParametricEQ.txt file for your headset.")
         import_preset.clicked.connect(self.import_eq_file)
-        pr_layout.addWidget(self.preset_pick, 1)
-        pr_layout.addWidget(apply_preset)
-        pr_layout.addWidget(import_preset)
-        layout.addWidget(presets_box)
+        preset_buttons.addWidget(apply_preset)
+        preset_buttons.addWidget(import_preset)
+        preset_buttons.addStretch(1)
+        pr_layout.addLayout(preset_buttons)
+        pv_layout.addWidget(presets_box)
+        pv_layout.addWidget(_wrapped_label(
+            "Starter presets load into the editor only. Fine-tune the curve, then click Save profile to keep it.",
+            muted=True,
+        ))
+        pv_layout.addStretch(1)
+        tabs.addTab("Starter presets")
+        tab_stack.addWidget(presets_tab)
 
-        game_box = QGroupBox("Game profile starter")
-        g_layout = QVBoxLayout(game_box)
-        g_layout.addWidget(QLabel("Creates an editable starting profile from curated game/genre recommendations (no live game-audio analysis). Auto-switch uses process name only."))
+        # --- Game EQ rules tab ---
+        rules_tab = QWidget()
+        r_layout = _compact_layout(QVBoxLayout(rules_tab), (8, 8, 8, 8), 8)
+        game_box = QGroupBox("Game EQ rules (shared across headsets)")
+        g_layout = _compact_layout(QVBoxLayout(game_box), (12, 10, 12, 8), 8)
+        g_layout.addWidget(_wrapped_label(
+            "Game rules are stored once for all headsets and match the focused game window or running "
+            "processes. Each headset can keep its own tuned curve for a rule; otherwise the rule's "
+            "offsets are layered onto that headset's Personal profile. No live game-audio analysis.",
+            muted=True,
+        ))
+
+        form = QFormLayout()
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(6)
+        saved_rule_row = QHBoxLayout()
+        saved_rule_row.setSpacing(6)
+        self.game_rule_pick = QComboBox()
+        self.game_rule_pick.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.game_rule_pick.setMinimumContentsLength(12)
+        self.game_rule_pick.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.game_rule_pick.currentIndexChanged.connect(self._game_rule_selected)
+        delete_rule = QPushButton("Delete selected rule")
+        delete_rule.clicked.connect(self._delete_game_rule)
+        saved_rule_row.addWidget(self.game_rule_pick, 1)
+        saved_rule_row.addWidget(delete_rule)
+        form.addRow("Saved rule", saved_rule_row)
+
         installed_row = QHBoxLayout()
-        installed_row.addWidget(QLabel("Detected installed game:"))
+        installed_row.setSpacing(6)
         self.installed_game_pick = QComboBox()
         self.installed_game_pick.addItem("Select a detected game (optional)", None)
+        self.installed_game_pick.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.installed_game_pick.setMinimumContentsLength(10)
+        self.installed_game_pick.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         scan_games = QPushButton("Scan installed games")
         scan_games.setToolTip("Scan common Steam/Epic locations for installed games (files/folders only).")
         scan_games.clicked.connect(self._scan_installed_games)
@@ -2912,36 +3540,67 @@ class AudioLabWindow(QMainWindow):
         installed_row.addWidget(self.installed_game_pick, 1)
         installed_row.addWidget(scan_games)
         installed_row.addWidget(use_game)
-        g_layout.addLayout(installed_row)
-        self.game_name = QLineEdit(); self.game_name.setPlaceholderText("Game name (e.g. Fortnite, World of Warships, Metro Exodus)")
+        form.addRow("Installed game", installed_row)
+
+        self.game_name = QLineEdit()
+        self.game_name.setPlaceholderText("Game name (e.g. Fortnite, World of Warships, Metro Exodus)")
+        form.addRow("Game name", self.game_name)
+
         self.game_goal = QComboBox()
+        self.game_goal.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.game_goal.setMinimumContentsLength(12)
+        self.game_goal.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         for key, label in list_game_types():
             self.game_goal.addItem(label, key)
-        # default to immersive FPS (good general pick) then user can change
         idx = self.game_goal.findData("open_world_rpg")
         if idx >= 0:
             self.game_goal.setCurrentIndex(idx)
+        form.addRow("Game type", self.game_goal)
+
         exe_row = QHBoxLayout()
-        self.game_executable = QLineEdit(); self.game_executable.setPlaceholderText("Optional .exe for auto-switch, e.g. FortniteClient-Win64-Shipping.exe")
+        exe_row.setSpacing(6)
+        self.game_executable = QLineEdit()
+        self.game_executable.setPlaceholderText("Executable for auto-switch, e.g. FortniteClient-Win64-Shipping.exe")
         pick_exe = QPushButton("Pick running process")
         pick_exe.clicked.connect(self._pick_game_executable)
         exe_row.addWidget(self.game_executable, 1)
         exe_row.addWidget(pick_exe)
-        g_layout.addWidget(self.game_name)
-        g_layout.addWidget(self.game_goal)
-        g_layout.addLayout(exe_row)
-        game = QPushButton("Create game profile")
-        game.clicked.connect(self.create_game_profile)
-        g_layout.addWidget(game)
-        self.game_recommendation = QLabel("Tip: enter a game name to get a recommended type (Fortnite, World of Warships, Metro series supported).")
-        self.game_recommendation.setWordWrap(True)
-        self.game_recommendation.setStyleSheet("color:#555;")
+        form.addRow("Executable", exe_row)
+
+        self.game_steam_appid = QLineEdit()
+        self.game_steam_appid.setPlaceholderText("Optional Steam app ID(s), comma-separated, e.g. 1172470")
+        form.addRow("Steam app IDs", self.game_steam_appid)
+
+        self.game_use_current_curve = QCheckBox("Use the current curve for this headset")
+        self.game_use_current_curve.setChecked(True)
+        self.game_use_current_curve.setToolTip(
+            "Store this headset's current EQ curve on the rule. Unchecked: only store the generic rule "
+            "offsets so every headset layers them on its own Personal profile.")
+        form.addRow(self.game_use_current_curve)
+        g_layout.addLayout(form)
+
+        game_row = QHBoxLayout()
+        game = QPushButton("Create / update game rule")
+        game.clicked.connect(self.create_game_rule)
+        game_row.addWidget(game)
+        game_row.addStretch(1)
+        g_layout.addLayout(game_row)
+
+        self.game_recommendation = _wrapped_label(
+            "Tip: enter a game name to get a recommended type (Fortnite, World of Warships, Metro series supported).",
+            muted=True,
+        )
         g_layout.addWidget(self.game_recommendation)
         self.game_name.textChanged.connect(self._update_game_recommendation)
         self.game_executable.textChanged.connect(self._update_game_recommendation)
-        layout.addWidget(game_box)
+        self._refresh_game_rule_choices()
+        r_layout.addWidget(game_box)
+        r_layout.addStretch(1)
+        tabs.addTab("Game EQ rules")
+        tab_stack.addWidget(rules_tab)
 
-        layout.addStretch(1)
+        layout.addWidget(tabs)
+        layout.addWidget(tab_stack)
         return page
 
     def _target_audio_device(self):
@@ -3148,7 +3807,10 @@ class AudioLabWindow(QMainWindow):
         self.installed_game_pick.clear()
         self.installed_game_pick.addItem("Select a detected game (optional)", None)
         for game in games:
-            label = f"{game.name} ({game.source})" + (f" - {game.exe_name}" if game.exe_name else "")
+            appid = getattr(game, "appid", "")
+            label = (f"{game.name} ({game.source}"
+                     + (f" {appid}" if appid else "") + ")"
+                     + (f" - {game.exe_name}" if game.exe_name else ""))
             self.installed_game_pick.addItem(label, game)
         self.installed_game_pick.blockSignals(False)
         self._set_status_indicator("ready", f"Found {len(games)} installed game(s). Select one to prefill a profile.")
@@ -3159,6 +3821,8 @@ class AudioLabWindow(QMainWindow):
             return
         self.game_name.setText(game.name)
         self.game_executable.setText(game.exe_name)
+        if hasattr(self, "game_steam_appid"):
+            self.game_steam_appid.setText(getattr(game, "appid", "") or "")
         rec = recommend_for_executable(game.exe_name) or recommend_for_game_name(game.name)
         if rec:
             idx = self.game_goal.findData(rec.goal)
@@ -3183,40 +3847,69 @@ class AudioLabWindow(QMainWindow):
             goal_label = self.game_goal.itemText(self.game_goal.findData(rec.goal)) if self.game_goal.findData(rec.goal) >= 0 else rec.goal
             self.game_recommendation.setText(f"Suggested for {rec.label}: {goal_label}. {rec.note}")
         elif name or exe:
-            self.game_recommendation.setText("No exact game match. Pick the closest type (FPS competitive, RPG/story, horror, racing/sim, etc.) and fine-tune by ear.")
+            self.game_recommendation.setText("No exact game match. Pick the closest type (competitive, action/platformer, strategy/sim, survival, horror, puzzle/story, etc.) and fine-tune by ear.")
         else:
             self.game_recommendation.setText("Tip: enter a game name to get a recommended type (Fortnite, World of Warships, Metro series supported).")
 
-    def create_game_profile(self):
+    def create_game_rule(self):
         name = self.game_name.text().strip() or "My game"
         device_id = self.device.currentData()
         executable = self.game_executable.text().strip()
+        steam_ids = [token.strip() for token in self.game_steam_appid.text().replace(";", ",").split(",")
+                     if token.strip().isdigit()]
         rec = recommend_for_game_name(name) or recommend_for_executable(executable)
+        goal = self.game_goal.currentData() or "competitive"
+        existing = rule_for_query(self.game_rules, name, executable)
+        if existing is None:
+            template = make_game_profile(device_id, name, goal, executable)
+            rule = GameRule(
+                unique_rule_id(self.game_rules, name),
+                name,
+                goal=goal,
+                offsets_db=[float(v) for v in template.graphic_gains],
+                preamp_trim_db=float(template.preamp_db),
+                notes=template.notes.replace("Starter game EQ (not generated from live game audio).", "").strip(),
+            )
+            self.game_rules.append(rule)
+        else:
+            rule = existing
+            rule.goal = goal
+            if name and name != rule.name:
+                rule.name = name
+        rule.__post_init__()
+        if executable:
+            normalized = normalize_executable_name(executable)
+            if normalized and normalized not in rule.executables:
+                rule.executables.append(normalized)
         if rec:
-            # Preselect recommendation when the game is recognized.
-            idx = self.game_goal.findData(rec.goal)
-            if idx >= 0 and self.game_goal.currentData() != rec.goal:
-                # keep user's explicit choice if they changed it away from recommendation? only nudge via label
-                pass
-        base_profile = self.profile if self.profile.source not in {"game_template", "bypass"} else next(
-            (p for p in self.profiles
-             if p.device_id == device_id and p.source not in {"game_template", "bypass"}), None)
-        profile = make_game_profile(
-            device_id, name, self.game_goal.currentData(),
-            executable, base_profile)
-        profile.name = self._unique_profile_name(profile.name, device_id)
-        self._bypass_restore_profile = None
-        if hasattr(self, "bypass_btn"):
-            self.bypass_btn.setText("Bypass EQ")
-        # Save immediately so it appears in profile lists / auto-switch.
-        self.profiles.append(deepcopy(profile))
-        self.store.save(self.profiles)
-        self._refresh_profile_choices(profile.name)
-        self._sync_native_bridge()
-        self._load_profile_into_ui(profile, status=f"Game profile created and saved: {profile.name}")
+            for alias in rec.exe_names:
+                normalized = normalize_executable_name(alias)
+                if normalized and normalized not in rule.executables:
+                    rule.executables.append(normalized)
+        for appid in steam_ids:
+            if appid not in rule.steam_appids:
+                rule.steam_appids.append(appid)
+        if self.game_use_current_curve.isChecked():
+            current = self.profile
+            if (current.device_id == device_id
+                    and current.source not in {"game_auto", "game_template", "bypass"}):
+                curve = {"gains": [float(v) for v in current.graphic_gains],
+                         "preamp_db": float(current.preamp_db)}
+                if current.parametric_bands:
+                    curve["parametric_bands"] = [b.__dict__.copy() for b in current.parametric_bands]
+                rule.device_curves[device_id] = curve
+        else:
+            rule.device_curves.pop(device_id, None)
+        self.rule_store.save(self.game_rules)
+        self._refresh_game_rule_choices(rule.id)
         self._refresh_game_profiles_status()
-        self._schedule_auto_apply("Game profile created")
-        self.stack.setCurrentIndex(0)
+        curve_note = (
+            "saved this headset's current curve on it" if device_id in rule.device_curves
+            else "uses the generic rule offsets layered on each headset's Personal profile")
+        self.game_status.setText(f"Game rule saved: {rule.name} ({curve_note}).")
+        self.game_recommendation.setText(
+            f"Saved rule '{rule.name}' matching {rule.matcher_summary()}. "
+            "Enable 'Auto-switch game EQ' to apply it automatically.")
 
     def _pick_game_executable(self):
         try:

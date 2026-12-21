@@ -56,9 +56,21 @@ class Headphone:
     name: str
     connection_notes: str
     apo_device_pattern: str = "all"
+    # Substrings that identify this headset's PipeWire output devices (matched
+    # against the sink description and node name, case-insensitive).
+    output_patterns: tuple[str, ...] = ()
+
+    def output_matches(self, description: str, node_name: str = "") -> bool:
+        haystack = f"{description} {node_name}".casefold()
+        patterns = self.output_patterns or (self.name,)
+        return any(pattern.casefold() in haystack for pattern in patterns)
 
 
 HEADPHONES = (
-    Headphone("arctis_nova_7", "SteelSeries Arctis Nova 7", "USB wireless dongle or 3.5 mm wired", "Arctis Nova 7"),
-    Headphone("momentum_5", "Sennheiser MOMENTUM 5 Wireless", "Bluetooth or wired connection", "MOMENTUM 5"),
+    Headphone("arctis_nova_7", "SteelSeries Arctis Nova 7", "USB wireless dongle or 3.5 mm wired", "Arctis Nova 7",
+              ("Arctis Nova 7",)),
+    Headphone("momentum_5", "Sennheiser MOMENTUM 5 Wireless", "Bluetooth or wired connection", "MOMENTUM 5",
+              ("MOMENTUM 5",)),
+    Headphone("jbl_flip_6", "JBL Flip 6", "Bluetooth speaker (A2DP)", "JBL Flip 6",
+              ("JBL Flip 6", "Party Pill")),
 )

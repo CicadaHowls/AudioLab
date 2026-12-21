@@ -1761,7 +1761,10 @@ def verify_pipewire_effect(
     finally:
         report("Restoring your profile...", 90)
         try:
-            apply_profile(original)
+            # Keep the device the check ran against; without target_sink the
+            # restore falls back to whatever PipeWire made default while the
+            # engine was restarting (e.g. HDMI instead of the tested speaker).
+            apply_profile(original, target_sink=target_sink)
         except Exception as error:
             restore_error = str(error)
     if restore_error:

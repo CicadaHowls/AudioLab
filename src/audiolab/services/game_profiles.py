@@ -70,7 +70,7 @@ _TYPE_PRESETS = {
         "note": "Keeps ambience/LFE weight while keeping voices and exploration cues clear.",
     },
     "immersive_fps": {
-        "label": "Immersive FPS / survival (atmosphere + cues)",
+        "label": "Immersive FPS / atmospheric shooter",
         "gains": (1.5, 2.0, 0.5, -0.5, -1.0, 0.5, 1.5, 2.0, 1.5, 0.5),
         "preamp_db": -1.5,
         "note": "Balances atmosphere/impact with directional cues and dialog clarity (good for Metro-like games).",
@@ -82,10 +82,58 @@ _TYPE_PRESETS = {
         "note": "Preserves rumble but lifts subtle cues and space. Reduce 8-16 kHz if hissy.",
     },
     "racing_sim": {
-        "label": "Racing / sim",
+        "label": "Racing / vehicle sim",
         "gains": (2.0, 2.5, 1.0, -0.5, -1.0, 0.0, 0.5, 1.5, 1.0, 0.0),
         "preamp_db": -1.5,
         "note": "Emphasizes engine/body and tire/road detail without over-sharpening highs.",
+    },
+    "survival_crafting": {
+        "label": "Survival / sandbox crafting",
+        "gains": (1.5, 2.0, 1.0, -0.5, -0.5, 0.5, 1.0, 1.5, 1.0, 0.5),
+        "preamp_db": -1.5,
+        "note": "Keeps world ambience and impact while lifting voices, resource cues and exploration detail.",
+    },
+    "action_platformer": {
+        "label": "Action / platformer / arcade",
+        "gains": (1.0, 1.5, 0.5, -0.5, 0.0, 0.5, 1.5, 2.0, 1.5, 0.5),
+        "preamp_db": -1.5,
+        "note": "Crisp transients and upper-mid clarity for hazards, music and movement cues with controlled bass.",
+    },
+    "fighting": {
+        "label": "Fighting / arena brawler",
+        "gains": (1.5, 2.0, 1.0, 0.0, 0.0, 1.0, 1.5, 1.5, 1.0, 0.5),
+        "preamp_db": -1.5,
+        "note": "Punchy impacts with clear voices and announcers; lower 2-4 kHz if effects feel forward or shouty.",
+    },
+    "rhythm": {
+        "label": "Rhythm / music",
+        "gains": (1.5, 2.0, 0.5, 0.0, -0.5, 0.5, 1.0, 1.5, 1.5, 1.0),
+        "preamp_db": -1.5,
+        "note": "Adds beat weight and crisp highs for rhythm/music games; reduce 8-16 kHz if cymbals or highs get harsh.",
+    },
+    "strategy_sim": {
+        "label": "Strategy / management / sim",
+        "gains": (0.5, 1.0, 0.5, -0.5, 0.0, 0.5, 1.0, 1.5, 1.0, 0.0),
+        "preamp_db": -1.0,
+        "note": "Moderate lows with clear mids/highs for alerts, voices and UI over long strategy or management sessions.",
+    },
+    "mmo_coop": {
+        "label": "MMO / co-op / live-service",
+        "gains": (1.0, 1.5, 0.5, 0.0, 0.0, 0.5, 1.0, 1.5, 1.0, 0.5),
+        "preamp_db": -1.5,
+        "note": "Comfortable long-session balance with voice/ability cues kept clear and bass controlled.",
+    },
+    "party_social": {
+        "label": "Party / social multiplayer",
+        "gains": (1.0, 1.5, 0.5, 0.0, 0.5, 1.0, 1.5, 1.5, 1.0, 0.5),
+        "preamp_db": -1.5,
+        "note": "Prioritizes voice/chat clarity and punchy effects; reduce 2-4 kHz if voices or effects get shouty.",
+    },
+    "narrative_puzzle": {
+        "label": "Puzzle / narrative / casual",
+        "gains": (0.5, 0.5, 0.5, 0.0, 0.5, 1.0, 1.0, 0.5, 0.0, 0.0),
+        "preamp_db": -0.5,
+        "note": "Voice-forward, gentle balance for story, puzzle and casual games with low listening fatigue.",
     },
     "balanced": {
         "label": "Balanced",

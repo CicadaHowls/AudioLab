@@ -617,6 +617,199 @@ def test_game_auto_switch_uses_pipewire_backend(qtbot, monkeypatch):
     window.game_timer.stop()
 
 
+def test_game_rule_focused_applies_curve_and_restores(qtbot, monkeypatch):
+    from audiolab.services.game_detection import FocusedWindow, RunningProcess
+    from audiolab.services.game_rules import GameRule
+
+    base = EqualizerProfile("Personal listening profile", "arctis_nova_7", [0.5] * 10, preamp_db=-1.0)
+    main_window.ProfileStore().save([base])
+    window, backend = _window(qtbot, monkeypatch)
+    rule = GameRule("fortnite", "Fortnite", executables=["fortnite.exe"],
+                    offsets_db=[1.0] * 10, preamp_trim_db=-2.0)
+    window.game_rules = [rule]
+    window._refresh_game_rule_choices(rule.id)
+    state = {
+        "procs": [RunningProcess(pid=50, comm="fortnite.exe",
+                                 exe_names=frozenset({"fortnite.exe"}))],
+        "focus": FocusedWindow(pid=50),
+    }
+    monkeypatch.setattr(main_window, "running_process_names", lambda: set())
+    monkeypatch.setattr(main_window, "scan_running_processes", lambda: state["procs"])
+    monkeypatch.setattr(main_window, "get_focused_window", lambda: state["focus"])
+    monkeypatch.setattr(main_window, "get_spotify_playback", lambda: None)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+
+    window.auto_game_switch.setChecked(True)
+
+    assert window.profile.name == "Fortnite"
+    assert window.profile.source == "game_auto"
+    assert window.profile.graphic_gains == [1.5] * 10
+    assert window.profile.preamp_db == -3.0
+    assert backend.applied[-1].name == "Fortnite"
+    assert window._active_game_focused is True
+    assert "Active game profile: Fortnite (focused)" in window.game_status.text()
+
+    # Game closed: restore the base profile.
+    state["procs"] = []
+    state["focus"] = FocusedWindow(pid=1)
+    window._poll_game_profiles()
+    assert window.profile == base
+    assert backend.applied[-1] == base
+    assert window._active_game_profile is None
+    assert "Game closed; restored the previous profile." in window.game_status.text()
+    window.game_timer.stop()
+
+
+def test_spotify_beats_background_game_but_focused_game_beats_spotify(qtbot, monkeypatch):
+    from audiolab.services.game_detection import FocusedWindow, RunningProcess
+    from audiolab.services.game_rules import GameRule
+    from audiolab.services.spotify_mpris import SpotifyPlayback
+
+    playback = [SpotifyPlayback("Playing", ("Daft Punk",), "One More Time")]
+    window, backend, base, tagged, mapped, calls = _spotify_window(qtbot, monkeypatch, playback[0])
+    monkeypatch.setattr(main_window, "get_spotify_playback", lambda: playback[0])
+    rule = GameRule("fortnite", "Fortnite", executables=["fortnite.exe"], offsets_db=[1.0] * 10)
+    window.game_rules = [rule]
+    window._refresh_game_rule_choices(rule.id)
+    proc = RunningProcess(pid=50, comm="fortnite.exe", exe_names=frozenset({"fortnite.exe"}))
+    state = {"procs": [proc], "focus": FocusedWindow(pid=999)}
+    monkeypatch.setattr(main_window, "running_process_names", lambda: set())
+    monkeypatch.setattr(main_window, "scan_running_processes", lambda: state["procs"])
+    monkeypatch.setattr(main_window, "get_focused_window", lambda: state["focus"])
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+    window.auto_spotify_switch.setChecked(True)
+    assert window.profile == mapped
+    window.auto_game_switch.setChecked(True)
+
+    # Background game does not steal the engine from Spotify.
+    assert window.profile == mapped
+    assert window._active_game_profile is None
+    assert "Spotify has priority" in window.game_status.text()
+
+    # A focused game outranks Spotify, and Spotify waits.
+    state["focus"] = FocusedWindow(pid=50)
+    window._poll_game_profiles()
+    assert window.profile.name == "Fortnite"
+    assert window._active_game_focused is True
+    applied_before = len(backend.applied)
+    window._poll_spotify_profile()
+    assert len(backend.applied) == applied_before
+    assert "paused while game profile 'Fortnite' is active" in window.spotify_status.text()
+
+    # Unfocus the game while Spotify keeps playing: the Spotify poll sees the
+    # fresh focus itself and takes over without waiting for a manual reset.
+    state["focus"] = FocusedWindow(pid=999)
+    window._poll_spotify_profile()
+    assert window.profile == mapped
+    assert window._active_game_profile is None
+    assert window._active_game_focused is False
+
+    # Pause Spotify while the background game is still running: the game rule
+    # becomes active via the next game poll.
+    playback[0] = SpotifyPlayback("Paused", ("Daft Punk",), "One More Time")
+    window._poll_spotify_profile()
+    window._poll_game_profiles()
+    assert window.profile.name == "Fortnite"
+    assert window._active_game_focused is False
+    window.spotify_timer.stop()
+    window.game_timer.stop()
+
+
+def test_focused_game_handoff_to_spotify_works_from_either_poll(qtbot, monkeypatch):
+    from audiolab.services.game_detection import FocusedWindow, RunningProcess
+    from audiolab.services.game_rules import GameRule
+    from audiolab.services.spotify_mpris import SpotifyPlayback
+
+    playback = [SpotifyPlayback("Playing", ("Daft Punk",), "One More Time")]
+    window, backend, base, tagged, mapped, calls = _spotify_window(qtbot, monkeypatch, playback[0])
+    monkeypatch.setattr(main_window, "get_spotify_playback", lambda: playback[0])
+    rule = GameRule("fortnite", "Fortnite", executables=["fortnite.exe"], offsets_db=[1.0] * 10)
+    window.game_rules = [rule]
+    window._refresh_game_rule_choices(rule.id)
+    proc = RunningProcess(pid=50, comm="fortnite.exe", exe_names=frozenset({"fortnite.exe"}))
+    state = {"procs": [proc], "focus": FocusedWindow(pid=50)}
+    monkeypatch.setattr(main_window, "running_process_names", lambda: set())
+    monkeypatch.setattr(main_window, "scan_running_processes", lambda: state["procs"])
+    monkeypatch.setattr(main_window, "get_focused_window", lambda: state["focus"])
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+    window.auto_spotify_switch.setChecked(True)
+    window.auto_game_switch.setChecked(True)
+    assert window.profile.name == "Fortnite"
+    assert window._active_game_focused is True
+
+    # Focus lost, game still running in background: the game poll itself hands
+    # the engine to Spotify and clears the stale focused state.
+    state["focus"] = FocusedWindow(pid=999)
+    window._poll_game_profiles()
+    assert window.profile == mapped
+    assert window._active_game_profile is None
+    assert window._active_game_focused is False
+    assert "Spotify has priority" in window.game_status.text()
+    assert window.spotify_status.text().startswith("Active Spotify profile: Daft Punk")
+
+    # Refocus the game, then hand off again with only the Spotify poll running.
+    state["focus"] = FocusedWindow(pid=50)
+    window._poll_game_profiles()
+    assert window.profile.name == "Fortnite"
+    state["focus"] = FocusedWindow(pid=999)
+    window._poll_spotify_profile()
+    assert window.profile == mapped
+    assert window._active_game_profile is None
+
+    # Pausing Spotify returns to the background game rule, not the base curve.
+    playback[0] = SpotifyPlayback("Paused", ("Daft Punk",), "One More Time")
+    window._poll_spotify_profile()
+    window._poll_game_profiles()
+    assert window.profile.name == "Fortnite"
+    assert window._active_game_focused is False
+    window.spotify_timer.stop()
+    window.game_timer.stop()
+
+
+def test_window_migrates_legacy_game_profiles_into_shared_rules(qtbot, monkeypatch):
+    base = EqualizerProfile("Personal listening profile", "arctis_nova_7", [0.0] * 10)
+    legacy = EqualizerProfile("Demo - Open-world RPG / story immersion", "arctis_nova_7",
+                              [1.0] * 10, preamp_db=-1.5, source="game_template",
+                              game_executable="demo.exe")
+    main_window.ProfileStore().save([base, legacy])
+
+    window, backend = _window(qtbot, monkeypatch)
+
+    assert [p.name for p in window.profiles] == ["Personal listening profile"]
+    assert len(window.game_rules) == 1
+    rule = window.game_rules[0]
+    assert rule.name == "Demo"
+    assert "demo.exe" in rule.executables
+    assert rule.device_curves["arctis_nova_7"] == {"gains": [1.0] * 10, "preamp_db": -1.5}
+    assert main_window.GameRuleStore().path.exists()
+    assert main_window.ProfileStore().path.with_name("profiles-pre-game-rules.json").exists()
+    assert "Demo" in window.game_profiles_status.text()
+
+
+def test_creating_game_rule_saves_shared_rule_and_headset_curve(qtbot, monkeypatch):
+    base = EqualizerProfile("Personal listening profile", "arctis_nova_7", [0.5] * 10, preamp_db=-1.0)
+    main_window.ProfileStore().save([base])
+    window, backend = _window(qtbot, monkeypatch)
+
+    window.game_name.setText("Demo Game")
+    window.game_executable.setText(r"C:\Games\DemoGame\Demo.exe")
+    window.game_steam_appid.setText("12345, 67890")
+    window.game_goal.setCurrentIndex(window.game_goal.findData("competitive"))
+    window.game_use_current_curve.setChecked(True)
+    window.create_game_rule()
+
+    assert len(window.game_rules) == 1
+    rule = window.game_rules[0]
+    assert rule.name == "Demo Game"
+    assert "demo.exe" in rule.executables
+    assert rule.steam_appids == ["12345", "67890"]
+    assert rule.device_curves["arctis_nova_7"]["gains"] == [0.5] * 10
+    assert rule.device_curves["arctis_nova_7"]["preamp_db"] == -1.0
+    saved = main_window.GameRuleStore().load()
+    assert len(saved) == 1 and saved[0].name == "Demo Game"
+    assert "Game rule saved: Demo Game" in window.game_status.text()
+
+
 def test_output_device_picker_selects_target_for_apply(qtbot, monkeypatch):
     window, backend = _window(qtbot, monkeypatch)
     combo = window.pw_output_combo
@@ -635,6 +828,51 @@ def test_output_device_picker_selects_target_for_apply(qtbot, monkeypatch):
     assert backend.target_sink == HDMI_SINK
     assert window.pw_output_combo.currentData() == HDMI_SINK
     assert "hdmi-stereo" in window.apo_status.text()
+
+
+def test_selecting_headset_switches_output_device_and_applies_its_profile(qtbot, monkeypatch):
+    JBL_SINK = "bluez_output.28_FA_19_BD_D1_D2.1"
+    arctis = EqualizerProfile("Personal listening profile", "arctis_nova_7", [0.0] * 10, preamp_db=-1.0)
+    jbl = EqualizerProfile("Personal listening profile", "jbl_flip_6", [1.7, 1.6, 0.7] + [0.0] * 7)
+    main_window.ProfileStore().save([arctis, jbl])
+    window, backend = _window(qtbot, monkeypatch, running_profile=arctis)
+    backend.devices.append({"id": 121, "name": JBL_SINK, "description": "Party Pill", "is_default": False})
+    window._refresh_pipewire_devices()
+
+    assert window.device.currentData() == "arctis_nova_7"
+    assert window.pw_output_combo.currentData() == HARDWARE_SINK
+
+    window.device.setCurrentIndex(window.device.findData("jbl_flip_6"))
+
+    assert window.profile.device_id == "jbl_flip_6"
+    assert backend.applied[-1].device_id == "jbl_flip_6"
+    assert backend.apply_calls[-1]["target_sink"] == JBL_SINK
+    assert backend.target_sink == JBL_SINK
+    assert window.pw_output_combo.currentData() == JBL_SINK
+    assert "Output switched to Party Pill" in window.apo_status.text()
+
+    window.device.setCurrentIndex(window.device.findData("arctis_nova_7"))
+
+    assert backend.applied[-1].device_id == "arctis_nova_7"
+    assert backend.apply_calls[-1]["target_sink"] == HARDWARE_SINK
+    assert window.pw_output_combo.currentData() == HARDWARE_SINK
+
+
+def test_selecting_headset_with_engine_stopped_sets_picker_target_only(qtbot, monkeypatch):
+    JBL_SINK = "bluez_output.28_FA_19_BD_D1_D2.1"
+    main_window.ProfileStore().save([
+        EqualizerProfile("Personal listening profile", "arctis_nova_7"),
+        EqualizerProfile("Personal listening profile", "jbl_flip_6"),
+    ])
+    window, backend = _window(qtbot, monkeypatch)
+    backend.devices.append({"id": 121, "name": JBL_SINK, "description": "Party Pill", "is_default": False})
+    window._refresh_pipewire_devices()
+
+    window.device.setCurrentIndex(window.device.findData("jbl_flip_6"))
+
+    assert backend.applied == []
+    assert window.pw_output_combo.currentData() == JBL_SINK
+    assert "Output device set to Party Pill" in window.apo_status.text()
 
 
 def test_output_device_picker_moves_running_engine(qtbot, monkeypatch):
@@ -843,7 +1081,35 @@ def test_spotify_switches_to_artist_profile_and_restores_when_paused(qtbot, monk
     assert window.profile == base
     # Startup sync copies the running profile from state, so compare by value.
     assert backend.applied[-1] == base
+    assert window.profile_choice.currentText() == "Listening"
     assert "Spotify stopped; restored the previous profile." in window.spotify_status.text()
+    window.spotify_timer.stop()
+
+
+def test_spotify_restore_updates_dropdown_and_preamp_for_engine_synced_profile(qtbot, monkeypatch):
+    from audiolab.services.spotify_mpris import SpotifyPlayback
+
+    base = EqualizerProfile("Personal listening profile", "arctis_nova_7", [1.7, 1.6, 0.7] + [0.0] * 7,
+                            preamp_db=-1.7)
+    mapped = EqualizerProfile("Spotify - Synthwave", "arctis_nova_7", [2.0, 2.0, 1.0] + [0.0] * 7,
+                              preamp_db=-1.0, spotify_artists=["Daft Punk"])
+    playback = [SpotifyPlayback("Playing", ("Daft Punk",), "One More Time")]
+    window, backend = _window(qtbot, monkeypatch, running_profile=base)
+    window.profiles = [base, mapped]
+    window._refresh_profile_choices(base.name)
+    monkeypatch.setattr(main_window, "get_spotify_playback", lambda: playback[0])
+    window.auto_spotify_switch.setChecked(True)
+
+    assert window.profile_choice.currentText() == "Spotify - Synthwave"
+    assert window.preamp_spin.value() == -1.0
+
+    playback[0] = SpotifyPlayback("Paused", ("Daft Punk",), "One More Time")
+    window._poll_spotify_profile()
+
+    assert window.profile == base
+    assert window.profile_choice.currentText() == "Personal listening profile"
+    assert window.preamp_spin.value() == -1.7
+    assert backend.applied[-1] == base
     window.spotify_timer.stop()
 
 
@@ -902,6 +1168,7 @@ def test_spotify_switching_pauses_while_game_profile_is_active(qtbot, monkeypatc
     window.auto_game_switch.setChecked(True)
     window.auto_game_switch.blockSignals(False)
     window._active_game_profile = game
+    window._active_game_focused = True
     applied_before = len(backend.applied)
     window._poll_spotify_profile()
 
@@ -909,6 +1176,7 @@ def test_spotify_switching_pauses_while_game_profile_is_active(qtbot, monkeypatc
     assert "paused while game profile 'Open World RPG' is active" in window.spotify_status.text()
 
     window._active_game_profile = None
+    window._active_game_focused = False
     window._poll_spotify_profile()
     assert backend.applied[-1] is mapped
     window.spotify_timer.stop()

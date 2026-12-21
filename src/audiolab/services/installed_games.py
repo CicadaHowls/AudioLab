@@ -20,6 +20,7 @@ class InstalledGame:
     exe_name: str
     source: str
     path: str = ""
+    appid: str = ""
 
     @property
     def key(self) -> str:
@@ -53,6 +54,20 @@ def _steam_libraries() -> list[Path]:
             roots.append(Path(value))
     # Common default
     roots.append(Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")) / "Steam")
+    # Linux Steam installs (native and Flatpak) plus an explicit override.
+    home = Path.home()
+    steam_root = os.environ.get("STEAM_ROOT", "").strip()
+    if steam_root:
+        roots.append(Path(steam_root))
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME", home / ".local" / "share"))
+    roots.extend([
+        xdg_data / "Steam",
+        home / ".local" / "share" / "Steam",
+        home / ".steam" / "steam",
+        home / ".steam" / "root",
+        home / ".var" / "app" / "com.valvesoftware.Steam" / ".local" / "share" / "Steam",
+        home / ".var" / "app" / "com.valvesoftware.Steam" / ".steam" / "steam",
+    ])
     libs: list[Path] = []
     seen = set()
     for root in roots:
@@ -60,7 +75,7 @@ def _steam_libraries() -> list[Path]:
             steamapps = lib if lib.name == "steamapps" else lib / "steamapps"
             if not steamapps.exists():
                 continue
-            resolved = str(steamapps).casefold()
+            resolved = str(steamapps.resolve()).casefold()
             if resolved in seen:
                 continue
             seen.add(resolved)
@@ -74,11 +89,39 @@ def _steam_libraries() -> list[Path]:
                 for match in re.finditer(r'"path"\s*"([^"]+)"', text, flags=re.IGNORECASE):
                     raw = match.group(1).replace("\\\\", "\\")
                     candidate = Path(raw) / "steamapps"
-                    cres = str(candidate).casefold()
+                    cres = str(candidate.resolve()).casefold()
                     if candidate.exists() and cres not in seen:
                         seen.add(cres)
                         libs.append(candidate)
     return libs
+
+
+# Steam libraries contain runtimes/tools (Proton, Steam Linux Runtime,
+# redistributables) that are not games; keep them out of the picker.
+_STEAM_TOOL_PREFIXES = (
+    "proton ",
+    "proton-",
+    "steam linux runtime",
+    "steamworks common redistributables",
+    "steamvr",
+    "wallpaper engine",
+)
+
+
+def _is_steam_tool(name: str, install_dir: str = "") -> bool:
+    lowered = (name or "").casefold().strip()
+    if any(lowered.startswith(prefix) for prefix in _STEAM_TOOL_PREFIXES):
+        return True
+    return (install_dir or "").casefold().startswith(("proton ", "steamlinuxruntime"))
+
+
+def _manifest_appid(manifest: Path) -> str:
+    stem = manifest.stem
+    if "_" in stem:
+        candidate = stem.split("_", 1)[1]
+        if candidate.isdigit():
+            return candidate
+    return ""
 
 
 def scan_steam_games() -> list[InstalledGame]:
@@ -94,11 +137,17 @@ def scan_steam_games() -> list[InstalledGame]:
             if not name_m or not dir_m:
                 continue
             name = name_m.group(1).strip()
-            install_dir = steamapps / "common" / dir_m.group(1)
-            exe = _pick_exe(install_dir, name)
+            install_dir_name = dir_m.group(1).strip()
+            if _is_steam_tool(name, install_dir_name):
+                continue
+            install_dir = steamapps / "common" / install_dir_name
+            exe = _pick_exe(install_dir, name) or _pick_linux_exe(install_dir, name)
             if not exe:
                 continue
-            games.append(InstalledGame(name=name, exe_name=exe.name, source="Steam", path=str(exe)))
+            games.append(InstalledGame(
+                name=name, exe_name=exe.name, source="Steam", path=str(exe),
+                appid=_manifest_appid(manifest),
+            ))
     return games
 
 
@@ -136,6 +185,40 @@ def _pick_exe(folder: Path, game_name: str) -> Path | None:
     candidates = preferred or fallback or [(0, exes[0])]
     candidates.sort(key=lambda item: (-item[0], len(str(item[1]))))
     return candidates[0][1]
+
+
+def _pick_linux_exe(folder: Path, game_name: str) -> Path | None:
+    """Find a native Linux game binary when there is no Windows ``.exe``."""
+    if not folder.exists():
+        return None
+    candidates: list[Path] = []
+    for base in (folder, folder / "bin", folder / "game"):
+        if not base.is_dir():
+            continue
+        try:
+            children = list(base.iterdir())
+        except OSError:
+            continue
+        for item in children:
+            if not item.is_file() or item.suffix.casefold() in {".so", ".sh", ".py", ".desktop", ".txt", ".json"}:
+                continue
+            if item.name.casefold().startswith(("unins", "crash", "report", "setup", "launcher")):
+                continue
+            if os.access(item, os.X_OK):
+                candidates.append(item)
+    if not candidates:
+        return None
+    name_hint = re.sub(r"[^a-z0-9]+", "", game_name.casefold())
+    def score(item: Path):
+        stem = re.sub(r"[^a-z0-9]+", "", item.stem.casefold())
+        points = 0
+        if name_hint and (stem in name_hint or name_hint in stem):
+            points += 20
+        if item.parent == folder:
+            points += 2
+        return (-points, len(str(item)))
+    candidates.sort(key=score)
+    return candidates[0]
 
 
 def scan_epic_games() -> list[InstalledGame]:

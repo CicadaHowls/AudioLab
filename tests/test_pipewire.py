@@ -673,7 +673,7 @@ def test_verify_pipewire_effect_measures_quiet_loud_and_restores(monkeypatch):
     real_apply = pipewire.apply_profile
 
     def tracking_apply(profile, **kwargs):
-        applied.append(profile.name)
+        applied.append((profile.name, kwargs.get("target_sink")))
         return real_apply(profile, **kwargs)
 
     levels = iter([-44.0, -20.0])
@@ -695,7 +695,11 @@ def test_verify_pipewire_effect_measures_quiet_loud_and_restores(monkeypatch):
     assert result["target_sink"] == hardware
     assert result["profile"] == "Personal"
     assert result["restored"] is True
-    assert applied == ["Personal [measure quiet]", "Personal [measure loud]", "Personal"]
+    assert applied == [
+        ("Personal [measure quiet]", hardware),
+        ("Personal [measure loud]", hardware),
+        ("Personal", hardware),
+    ]
     assert captured == [(hardware, "verify-1000hz.wav"), (hardware, "verify-1000hz.wav")]
     saved = json.loads(pipewire.engine_state_path().read_text())
     assert saved["profile_dict"]["name"] == "Personal"

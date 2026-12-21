@@ -1,0 +1,12 @@
+{
+  "KPlugin": {
+    "Id": "audiolab-focus",
+    "Name": "AudioLab Focus Bridge",
+    "Description": "Reports the active window (PID, class, title) to AudioLab for game-profile detection.",
+    "Version": "1.0",
+    "License": "GPL-3.0-or-later"
+  },
+  "KPackageStructure": "KWin/Script",
+  "X-Plasma-API": "javascript",
+  "X-Plasma-MainScript": "code/main.js"
+}

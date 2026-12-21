@@ -1,7 +1,9 @@
 from audiolab.models.profile import EqualizerProfile
 from audiolab.services.game_detection import (
+    FocusedWindow, RunningProcess, _extract_pid_names_and_appids, detect_game,
     find_running_game_profile, normalize_executable_name, normalize_process_names,
 )
+from audiolab.services.game_rules import GameRule
 
 
 def test_normalize_executable_accepts_windows_path_and_extensionless_name():
@@ -19,3 +21,45 @@ def test_finds_only_matching_game_profile_for_selected_headset():
     manual = EqualizerProfile("Manual", "nova", game_executable="game.exe")
     assert find_running_game_profile([manual, other_device, game], {"GAME.EXE"}, "nova") == game
     assert find_running_game_profile([game], {"other.exe"}, "nova") is None
+
+
+def test_proton_process_extracts_game_exe_and_steam_appid():
+    env = b"SteamAppId=1172470\0WINEPREFIX=/home/user/.wine\0"
+    names, appids, wine = _extract_pid_names_and_appids(
+        42, "wine64-preloader",
+        ["Z:\\home\\user\\Steam\\steamapps\\common\\Game\\Game.exe", "-applaunch", "1172470"],
+        env)
+    assert "game.exe" in names
+    assert "1172470" in appids
+    assert wine is True
+
+
+def test_detection_prefers_focused_rule_over_background_rule():
+    rpg = GameRule("rpg", "RPG", executables=["rpg.exe"])
+    shooter = GameRule("fps", "Shooter", executables=["fps.exe"])
+    processes = [
+        RunningProcess(pid=10, comm="rpg.exe", exe_names=frozenset({"rpg.exe"})),
+        RunningProcess(pid=20, comm="fps.exe", exe_names=frozenset({"fps.exe"})),
+    ]
+    result = detect_game([rpg, shooter], processes, FocusedWindow(pid=20))
+    assert result.focused_rule is shooter
+    assert result.background_rule is rpg
+    assert result.focused is True
+
+    # No focus information: only the background fallback matches.
+    result = detect_game([rpg, shooter], processes, None)
+    assert result.focused_rule is None
+    assert result.background_rule is rpg
+    assert result.focused is False
+
+
+def test_detection_matches_steam_appid_and_window_class():
+    rule = GameRule("fortnite", "Fortnite", executables=["unrelated.exe"],
+                    steam_appids=["1172470"], wm_classes=["steam_app_1172470"],
+                    title_patterns=["^Fortnite"])
+    processes = [RunningProcess(pid=7, comm="wine64-preloader",
+                                exe_names=frozenset(),
+                                steam_appids=frozenset({"1172470"}))]
+    assert detect_game([rule], processes, None).background_rule is rule
+    focus = FocusedWindow(pid=99, wm_class="steam_app_1172470", title="Fortnite")
+    assert detect_game([rule], processes, focus).focused_rule is rule

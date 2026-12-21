@@ -268,10 +268,31 @@ Apply notes:
   in the engine state, so it stays correct even if the editor shows a different
   profile.
 - **Auto-apply changes** re-applies the profile to the engine (debounced);
-  it pauses during bypass and A/B. **Auto-switch game EQ** matches saved game
-  profiles against running process names (on Linux read from `/proc`, so
-  `game.exe` and extensionless names both work) and applies/restores them
-  through the engine.
+  it pauses during bypass and A/B. **Auto-switch game EQ** applies shared
+  device-independent game rules (`~/.config/AudioLab/game_rules.json`): a rule
+  matches by executable aliases, Steam app ID, WM class or window-title regex.
+  A rule has an optional per-headset absolute curve (`device_curves[device_id]`)
+  and otherwise layers `offsets_db` + `preamp_trim_db` on that headset's
+  Personal profile. Rules are applied as transient `source="game_auto"`
+  profiles through the engine and restored when the game closes. Legacy
+  `game_template` profiles are migrated once into rules (backup
+  `profiles-pre-game-rules.json`).
+  - **Detection:** `/proc` scans (comm, cmdline, parent, SteamAppId env,
+    Proton/Wine markers) identify running games; the focused window is read
+    from the KWin focus bridge on KDE Wayland (next), else `xprop` on
+    X11/XWayland, `kdotool` if installed, or the Win32 foreground window.
+  - **Focus bridge (KDE Wayland):** KWin does not expose the active window to
+    unprivileged Wayland clients. `focus_bridge.py` registers the session-bus
+    service `org.audiolab.Focus` (`/Focus`, `Update(pid, wmClass, title)`), and
+    the KWin script `config/kwin/audiolab-focus` reports the active window on
+    activation, title change and a 2 s heartbeat. Updates are cached in
+    `~/.config/AudioLab/focus.json` (fresh for 10 s) so a restarted AudioLab
+    picks up the current focus immediately. Install/enable with
+    `bash scripts/install_audiolab_focus_kwin.sh --apply` (writes the absolute
+    `~/.config/kwinrc` path and calls `org.kde.KWin.reconfigure`); verify with
+    `busctl --user call org.kde.KWin /Scripting org.kde.kwin.Scripting isScriptLoaded s audiolab-focus`.
+    If no fresh focus is available detection falls back to background process
+    matching. No per-game output pinning: the headset selector owns routing.
 - Windows-only controls are hidden on Linux: APO target pattern and files
   boxes, Start with Windows, native engine export, Export APO config.
 
@@ -300,12 +321,18 @@ module, network access or Spotify account is needed
   place when the engine allows it); when Spotify stops (or no longer matches)
   the profile that was active before is re-applied. Turning the option off
   restores that profile and stops the timer.
-- **Priority:** game profile > Spotify profile > default. Spotify switching is
-  paused while a game profile is active, during A/B, measurement, bypass or
-  output-device recovery, and while the engine is off; `spotify_status` under
-  the Options row says why. A failed apply is forgotten and retried on the
-  next poll; MPRIS/`busctl` errors are shown in that line without touching
-  the engine.
+- **Priority:** focused game rule > Spotify playing > background game rule
+  (or legacy game profile) > base profile. Both timers resolve through the
+  same side-effect-free `_resolve_auto_context()` and act on it, so whichever
+  fires first sees the current focus: a focused game pauses Spotify, and when
+  it loses focus while Spotify plays the game state is cleared and Spotify
+  takes over (also if the game poll runs first). If Spotify pauses while the
+  game is still running in the background, the background rule returns on
+  the next game poll. Spotify switching is paused during A/B, measurement,
+  bypass or output-device recovery and while the engine is off;
+  `spotify_status` under the Options row says why. A failed apply is
+  forgotten and retried on the next poll; MPRIS/`busctl` errors are shown in
+  that line without touching the engine.
 - Enabling the checkbox requires at least one saved profile on the current
   headset with a Spotify tag or artist mapping (otherwise an information
   dialog explains how to tag one).
