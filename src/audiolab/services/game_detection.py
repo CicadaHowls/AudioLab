@@ -441,12 +441,29 @@ def process_matches_rule(rule, process: RunningProcess) -> bool:
     return False
 
 
+def _wm_class_matches(wm_class: str, wanted: str) -> bool:
+    """Match a WM class token exactly (never as a substring of a longer class).
+
+    Window classes can contain several tokens (xprop joins both WM_CLASS
+    strings, and Windows focus appends the exe name). Matching whole tokens
+    keeps ``steam_app_20`` (Team Fortress Classic) from matching
+    ``steam_app_2050650`` (Resident Evil 4).
+    """
+    wanted = str(wanted or "").casefold().strip()
+    if not wanted:
+        return False
+    haystack = str(wm_class or "").casefold().strip()
+    if not haystack:
+        return False
+    tokens = {token for token in re.split(r'[\s,"]+', haystack) if token}
+    return wanted == haystack or wanted in tokens
+
+
 def focus_matches_rule(rule, focus: FocusedWindow | None) -> bool:
     if focus is None:
         return False
     if rule.wm_classes and focus.wm_class:
-        haystack = focus.wm_class.casefold()
-        if any(str(cls).casefold() in haystack for cls in rule.wm_classes if cls):
+        if any(_wm_class_matches(focus.wm_class, cls) for cls in rule.wm_classes if cls):
             return True
     if rule.title_patterns and focus.title:
         for pattern in rule.title_patterns:

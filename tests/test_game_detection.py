@@ -70,6 +70,29 @@ def test_detection_prefers_focused_rule_over_background_rule():
     assert result.focused is False
 
 
+def test_window_class_match_is_token_exact_not_substring():
+    tfc = GameRule("team-fortress-classic", "Team Fortress Classic",
+                   wm_classes=["steam_app_20"])
+    re4 = GameRule("resident-evil-4", "Resident Evil 4", executables=["re4.exe"],
+                   steam_appids=["2050650"], wm_classes=["steam_app_2050650"])
+    re4_proc = RunningProcess(pid=30, comm="re4.exe", exe_names=frozenset({"re4.exe"}))
+    focus = FocusedWindow(pid=30, wm_class="steam_app_2050650", title="Resident Evil 4")
+    result = detect_game([tfc, re4], [re4_proc], focus)
+    assert result.focused_rule is re4
+
+    # Multi-token classes (xprop joins both WM_CLASS strings) and exact classes still match.
+    assert detect_game([tfc], [], FocusedWindow(
+        pid=1, wm_class="steam_app_20 steam_app_20", title="")).focused_rule is tfc
+    wows = GameRule("world-of-warships", "World of Warships",
+                    wm_classes=["steam_app_552990", "world of warships"])
+    assert detect_game([wows], [], FocusedWindow(
+        pid=1, wm_class="World of Warships", title="")).focused_rule is wows
+    assert detect_game([wows], [], FocusedWindow(
+        pid=1, wm_class="steam_app_552990", title="")).focused_rule is wows
+    assert detect_game([wows], [], FocusedWindow(
+        pid=1, wm_class="steam_app_5529900", title="")).focused_rule is None
+
+
 def test_detection_matches_steam_appid_and_window_class():
     rule = GameRule("fortnite", "Fortnite", executables=["unrelated.exe"],
                     steam_appids=["1172470"], wm_classes=["steam_app_1172470"],
