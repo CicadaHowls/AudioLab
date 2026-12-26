@@ -63,6 +63,11 @@ run() {
         "$@"
     fi
 }
+ui_pids() {
+    # Match only the exact interpreter invocation (anchored), never a shell or
+    # editor whose command line merely contains the same words.
+    pgrep -f -- "^${PY} -m audiolab$" | grep -vx -e "$$" -e "$PPID" || true
+}
 
 # 1. Update the checkout (only when clean; never touch local work).
 if [ "$DO_PULL" -eq 1 ]; then
@@ -145,7 +150,7 @@ if [ "$DO_RESTART" -eq 0 ]; then
     say "Skipping UI restart (--no-restart)."
     exit 0
 fi
-PIDS="$(pgrep -f -- "$PY -m audiolab" || true)"
+PIDS="$(ui_pids)"
 if [ -z "$PIDS" ]; then
     say "AudioLab UI is not running; nothing to restart."
     say "Start it with: PYTHONPATH=$ROOT/src $PY -m audiolab"
@@ -190,7 +195,7 @@ setsid env -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_CACHE_HOME \
     XDG_RUNTIME_DIR="$RUNTIME_DIR" DBUS_SESSION_BUS_ADDRESS="$DBUS_VALUE" \
     PYTHONPATH="$ROOT/src" nohup "$PY" -m audiolab >>"$LOG" 2>&1 </dev/null &
 sleep 3
-NEW_PID="$(pgrep -f -- "$PY -m audiolab" | head -n 1 || true)"
+NEW_PID="$(ui_pids | head -n 1)"
 if [ -n "$NEW_PID" ]; then
     say "AudioLab UI restarted (PID $NEW_PID). Log: $LOG"
 else
