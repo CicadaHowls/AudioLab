@@ -60,6 +60,8 @@ from audiolab.services.measurement_history import (
 from audiolab.services.audio_backend import uses_pipewire
 from audiolab.integrations import pipewire as pipewire_backend
 from audiolab.ui.response_graph import ResponseGraph
+from audiolab.ui.theme import mix_palette_colors as _mix_palette_colors
+from audiolab.ui.theme import theme_colors as _theme_colors
 from audiolab.ui.visualizer import VisualizerPage
 
 
@@ -83,60 +85,6 @@ def _set_slider_gain(slider, gain: float) -> None:
     slider.blockSignals(True)
     slider.setValue(_gain_to_slider(gain))
     slider.blockSignals(False)
-
-
-def _mix_palette_colors(first: QColor, second: QColor, first_weight: float) -> QColor:
-    weight = max(0.0, min(1.0, float(first_weight)))
-    return QColor(
-        round(first.red() * weight + second.red() * (1.0 - weight)),
-        round(first.green() * weight + second.green() * (1.0 - weight)),
-        round(first.blue() * weight + second.blue() * (1.0 - weight)),
-    )
-
-
-def _theme_colors(palette: QPalette | None = None) -> dict[str, str]:
-    """Stylesheet colors that follow the active Qt palette.
-
-    Light-theme values are the original fixed colors. Dark palettes (Breeze
-    Dark on KDE) get palette-derived surfaces and readable muted text instead
-    of light-only hex values painted onto a dark window.
-    """
-    if palette is None:
-        app = QApplication.instance()
-        palette = app.palette() if app is not None else None
-    if palette is None or palette.color(QPalette.ColorRole.Window).lightness() >= 128:
-        return {
-            "group_border": "#d8dee8",
-            "nav_text": "#4a5568",
-            "nav_hover_bg": "#eef3fa",
-            "nav_hover_text": "#1f4e79",
-            "nav_checked": "#0b65c2",
-            "card_bg": "#f7f9fc",
-            "card_border": "#e1e6ee",
-            "muted": "#5f6b7a",
-            "badge_bg": "#eef3fa",
-            "badge_text": "#35506f",
-            "warning": "#8a5a00",
-        }
-    window = palette.color(QPalette.ColorRole.Window)
-    text = palette.color(QPalette.ColorRole.Text)
-    button = palette.color(QPalette.ColorRole.Button)
-    mid = palette.color(QPalette.ColorRole.Mid)
-    highlight = palette.color(QPalette.ColorRole.Highlight)
-    muted = _mix_palette_colors(text, window, 0.68).name()
-    return {
-        "group_border": mid.name(),
-        "nav_text": muted,
-        "nav_hover_bg": button.name(),
-        "nav_hover_text": text.name(),
-        "nav_checked": highlight.name(),
-        "card_bg": button.name(),
-        "card_border": mid.name(),
-        "muted": muted,
-        "badge_bg": button.name(),
-        "badge_text": muted,
-        "warning": _mix_palette_colors(QColor("#f0b357"), window, 0.85).name(),
-    }
 
 
 def _wrapped_label(text: str = "", *, muted: bool = False, bold: bool = False) -> QLabel:
@@ -392,7 +340,11 @@ class AudioLabWindow(QMainWindow):
         self.device = QComboBox()
         for headset in HEADPHONES:
             self.device.addItem(headset.name, headset.id)
-        self.profile = self._current_profile()
+        # Keep the editor's profile independent from the saved list so value
+        # comparisons can detect unsaved slider/settings edits, and so editing
+        # never mutates a saved profile in memory before Save is clicked.
+        self.profile = deepcopy(self._current_profile())
+        self._temporary_baseline: dict | None = self.profile.to_dict()
         self.device.currentIndexChanged.connect(self._device_changed)
         self.profile_choice = QComboBox()
         self._refresh_profile_choices(self.profile.name)
@@ -598,6 +550,12 @@ class AudioLabWindow(QMainWindow):
         export_native.clicked.connect(self.export_native_config)
         about = QPushButton("About")
         about.clicked.connect(self._show_about)
+        self.dirty_label = QLabel("Unsaved changes")
+        self.dirty_label.setVisible(False)
+        self.dirty_label.setToolTip(
+            "This profile has slider or setting changes that are not saved yet. Click Save profile "
+            "(Ctrl+S) to keep them; automatic game/Spotify switching pauses until you save or revert.")
+        actions.addWidget(self.dirty_label)
         actions.addWidget(save)
         actions.addWidget(export_profile)
         actions.addWidget(import_profile)
@@ -606,6 +564,7 @@ class AudioLabWindow(QMainWindow):
         actions.addStretch(1)
         actions.addWidget(about)
         layout.addLayout(actions)
+        self._update_dirty_indicator()
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
@@ -677,6 +636,17 @@ class AudioLabWindow(QMainWindow):
         return next((p for p in self.profiles if p.device_id == device_id), EqualizerProfile("Default", device_id))
 
     def _device_changed(self, _index):
+        old_device = getattr(self.profile, "device_id", None) if getattr(self, "profile", None) else None
+        new_device = self.device.currentData()
+        if (old_device and new_device and new_device != old_device
+                and self._has_unsaved_changes()
+                and not self._confirm_leave_unsaved("switch headsets")):
+            index = self.device.findData(old_device)
+            if index >= 0:
+                self.device.blockSignals(True)
+                self.device.setCurrentIndex(index)
+                self.device.blockSignals(False)
+            return
         self._return_profile = None
         self._active_game_profile = None
         self._active_game_rule = None
@@ -763,6 +733,12 @@ class AudioLabWindow(QMainWindow):
     def _profile_changed(self, index):
         profile = self.profile_choice.itemData(index)
         if profile is None:
+            return
+        if (self._is_same_profile(profile, self.profile)
+                and profile.to_dict() == self.profile.to_dict()):
+            return
+        if self._has_unsaved_changes() and not self._confirm_leave_unsaved("switch profiles"):
+            self._select_profile_in_combo(self.profile.name)
             return
         if self._bypass_restore_profile is not None:
             self._bypass_restore_profile = None
@@ -1039,9 +1015,11 @@ class AudioLabWindow(QMainWindow):
 
     def _spotify_tag_changed(self, checked):
         self.profile.spotify_profile = bool(checked)
+        self._update_dirty_indicator()
 
     def _spotify_artists_changed(self, text):
         self.profile.spotify_artists = split_artists(text)
+        self._update_dirty_indicator()
 
     def _open_engine_folder(self):
         folder = pipewire_backend.engine_config_path().parent
@@ -2362,12 +2340,14 @@ class AudioLabWindow(QMainWindow):
             )
             return
         if target.device_id == self.profile.device_id:
-            self.profile = target
+            self.profile = deepcopy(target)
+            self._temporary_baseline = None
             self._refresh_profile_choices(target.name)
             for slider, gain in zip(self.sliders, target.graphic_gains):
                 _set_slider_gain(slider, gain)
             self._sync_slider_labels()
             self._reload_band_rows()
+            self._update_dirty_indicator()
         self._refresh_apo_status(f"Restored leftover measurement profile to {target.name}")
 
     def _open_sound_settings(self):
@@ -2657,6 +2637,7 @@ class AudioLabWindow(QMainWindow):
             self.game_status.setText(f"Could not change startup setting: {error}")
 
     def _schedule_auto_apply(self, reason: str | None = None):
+        self._update_dirty_indicator()
         if reason:
             self._refresh_apo_status(reason)
         if hasattr(self, "auto_apply_apo") and self.auto_apply_apo.isChecked():
@@ -2702,9 +2683,11 @@ class AudioLabWindow(QMainWindow):
                 and current.source not in {"game_auto", "game_template", "bypass"}
                 and not getattr(current, "spotify_profile", False)
                 and not getattr(current, "spotify_artists", None)):
-            return current
+            # Snapshot the editor profile: later edits/reverts replace the
+            # editor object, and the restore target must stay what was active.
+            return deepcopy(current)
         return next(
-            (p for p in self.profiles
+            (deepcopy(p) for p in self.profiles
              if p.device_id == device_id
              and p.source not in {"game_auto", "game_template", "bypass"}
              and not getattr(p, "spotify_profile", False)
@@ -2739,9 +2722,16 @@ class AudioLabWindow(QMainWindow):
             self.game_timer.start()
             self.game_status.setText("Watching for game rules...")
         else:
+            if (self._active_game_profile is not None and self._return_profile is not None
+                    and self._has_unsaved_changes()
+                    and not self._confirm_leave_unsaved("turn off automatic game switching")):
+                self.auto_game_switch.blockSignals(True)
+                self.auto_game_switch.setChecked(True)
+                self.auto_game_switch.blockSignals(False)
+                return
             self.game_timer.stop()
             if self._active_game_profile is not None and self._return_profile is not None:
-                self._activate_profile(self._return_profile, apply_to_apo=True)
+                self._activate_profile(self._return_profile, apply_to_apo=True, force=True)
             self._active_game_profile = None
             self._active_game_rule = None
             self._active_game_focused = False
@@ -2897,10 +2887,6 @@ class AudioLabWindow(QMainWindow):
             base = self._return_profile or self._return_base_profile(device_id)
             if target_rule is not None:
                 target_profile = resolve_game_profile(target_rule, base)
-            # A game taking over from Spotify owns the engine now; forget the
-            # Spotify return state so a later pause cannot restore over the game.
-            if self._active_spotify_profile is not None or self._spotify_return_profile is not None:
-                self._clear_active_spotify()
 
             if self._game_target_active(target_profile, target_rule, target_focused):
                 self._active_game_profile = target_profile
@@ -2911,10 +2897,17 @@ class AudioLabWindow(QMainWindow):
                         f"Active game profile: {target_profile.name} ({context})")
                 return
 
+            if not self._activate_profile(target_profile, apply_to_apo=True):
+                # Unsaved editor edits: keep them and retry on a later poll.
+                self._refresh_game_profiles_status(active=None)
+                return
+            # A game taking over from Spotify owns the engine now; forget the
+            # Spotify return state so a later pause cannot restore over the game.
+            if self._active_spotify_profile is not None or self._spotify_return_profile is not None:
+                self._clear_active_spotify()
             self._active_game_rule = target_rule
             self._active_game_focused = target_focused
             self._active_game_profile = target_profile
-            self._activate_profile(target_profile, apply_to_apo=True)
             context = "focused" if target_focused else "background"
             if self._pipewire:
                 self.game_status.setText(
@@ -2928,11 +2921,15 @@ class AudioLabWindow(QMainWindow):
             self._refresh_game_profiles_status()
             return
         previous = self._return_profile
-        self._clear_active_game()
         if previous is not None:
-            self._activate_profile(previous, apply_to_apo=True)
+            if not self._activate_profile(previous, apply_to_apo=True):
+                # Unsaved editor edits: stay on the game state and retry later.
+                self._refresh_game_profiles_status()
+                return
+            self._clear_active_game()
             self.game_status.setText("Game closed; restored the previous profile.")
         else:
+            self._clear_active_game()
             self.game_status.setText("Game closed.")
         self._refresh_game_profiles_status()
 
@@ -2961,10 +2958,19 @@ class AudioLabWindow(QMainWindow):
             self.spotify_status.setText("Watching Spotify playback...")
             self._poll_spotify_profile()
         else:
+            if (self._active_spotify_profile is not None and self._spotify_return_profile is not None
+                    and self._active_game_profile is None
+                    and self._has_unsaved_changes()
+                    and not self._confirm_leave_unsaved("turn off automatic Spotify switching")):
+                self.auto_spotify_switch.blockSignals(True)
+                self.auto_spotify_switch.setChecked(True)
+                self.auto_spotify_switch.blockSignals(False)
+                return
             self.spotify_timer.stop()
             if (self._active_spotify_profile is not None and self._spotify_return_profile is not None
                     and self._active_game_profile is None):
-                self._activate_profile(self._spotify_return_profile, apply_to_apo=True, status_target="spotify")
+                self._activate_profile(self._spotify_return_profile, apply_to_apo=True,
+                                       status_target="spotify", force=True)
             self._clear_active_spotify()
             self.spotify_status.setText("Automatic Spotify switching is off.")
 
@@ -3037,7 +3043,10 @@ class AudioLabWindow(QMainWindow):
                     self.spotify_status.setText(playback_text)
                 return
             if self._spotify_return_profile is not None:
-                self._activate_profile(self._spotify_return_profile, apply_to_apo=True, status_target="spotify")
+                if not self._activate_profile(self._spotify_return_profile, apply_to_apo=True,
+                                              status_target="spotify"):
+                    # Unsaved editor edits: keep them and retry on a later poll.
+                    return
             self._active_spotify_profile = None
             self._spotify_return_profile = None
             if playback is not None and playback.playing:
@@ -3052,16 +3061,21 @@ class AudioLabWindow(QMainWindow):
                 return
         if self._active_spotify_profile is None:
             if self._spotify_return_profile is not None:
-                current = self._spotify_return_profile
+                return_profile = self._spotify_return_profile
             else:
-                current = self.profile
-                if (getattr(current, "game_executable", "").strip()
-                        or current.source in {"game_auto", "game_template"}
-                        or current == matched):
-                    current = self._return_base_profile(ctx["device_id"])
-            self._spotify_return_profile = current
+                return_profile = self.profile
+                if (getattr(return_profile, "game_executable", "").strip()
+                        or return_profile.source in {"game_auto", "game_template"}
+                        or return_profile == matched):
+                    return_profile = self._return_base_profile(ctx["device_id"])
+        else:
+            return_profile = self._spotify_return_profile
+        if not self._activate_profile(matched, apply_to_apo=True, status_target="spotify"):
+            # Unsaved editor edits: keep them and retry on a later poll.
+            return
+        if self._spotify_return_profile is None and return_profile is not None:
+            self._spotify_return_profile = return_profile
         self._active_spotify_profile = matched
-        self._activate_profile(matched, apply_to_apo=True, status_target="spotify")
         status = self._last_pipewire_status or {}
         if status.get("running") and status.get("profile") == matched.name:
             self.spotify_status.setText(f"Active Spotify profile: {matched.name} | {playback_text}")
@@ -3069,21 +3083,33 @@ class AudioLabWindow(QMainWindow):
             # Apply failed: forget the active match so the next poll retries.
             self._active_spotify_profile = None
 
-    def _activate_profile(self, profile, apply_to_apo=False, status_target="game"):
-        self.profile = profile
+    def _activate_profile(self, profile, apply_to_apo=False, status_target="game", *, force=False):
+        if (not force and self._has_unsaved_changes()
+                and profile.to_dict() != self.profile.to_dict()):
+            label = self.spotify_status if status_target == "spotify" else self.game_status
+            label.setText(
+                f"Automatic switching paused: '{self.profile.name}' has unsaved changes. "
+                "Save or revert them to resume automatic switching.")
+            self._update_dirty_indicator()
+            return False
+        # Editor gets its own copy so later slider edits cannot mutate the
+        # saved list object before Save is clicked.
+        self.profile = deepcopy(profile)
+        self._temporary_baseline = self.profile.to_dict()
+        self._update_dirty_indicator()
         self.profile_choice.blockSignals(True)
         index = next((i for i in range(self.profile_choice.count())
-                      if self.profile_choice.itemData(i) == profile), -1)
+                      if self.profile_choice.itemData(i) == self.profile), -1)
         if index < 0:
             # Startup sync builds the editor profile from engine state, so the
             # restored profile may be a value copy rather than the dropdown's
             # object; fall back to matching by name so the dropdown still updates.
             index = next((i for i in range(self.profile_choice.count())
-                          if self.profile_choice.itemText(i) == profile.name), -1)
+                          if self.profile_choice.itemText(i) == self.profile.name), -1)
         self.profile_choice.blockSignals(False)
         if index >= 0:
             self.profile_choice.setCurrentIndex(index)
-        for slider, gain in zip(self.sliders, profile.graphic_gains):
+        for slider, gain in zip(self.sliders, self.profile.graphic_gains):
             _set_slider_gain(slider, gain)
         self._sync_slider_labels()
         self._sync_preamp_control()
@@ -3094,7 +3120,7 @@ class AudioLabWindow(QMainWindow):
             self._refresh_apo_devices()
         if not apply_to_apo:
             self._refresh_game_profiles_status(active=self._active_game_profile)
-            return
+            return True
         if self._pipewire:
             label = self.spotify_status if status_target == "spotify" else self.game_status
             label_name = "Active Spotify profile" if status_target == "spotify" else "Active game profile"
@@ -3103,12 +3129,12 @@ class AudioLabWindow(QMainWindow):
             else:
                 label.setText(f"Could not apply {profile.name} through PipeWire")
             self._refresh_game_profiles_status(active=self._active_game_profile)
-            return
+            return True
         config = discover_apo_config()
         if config is None:
             self.game_status.setText("Game profile selected; apply APO once to set its config path.")
             self._refresh_game_profiles_status(active=self._active_game_profile)
-            return
+            return True
         try:
             backup = apply_profile_to_config(profile, config)
             remember_config_path(config)
@@ -3120,6 +3146,7 @@ class AudioLabWindow(QMainWindow):
         except (OSError, UnicodeError, ValueError) as error:
             self.game_status.setText(f"Could not apply {profile.name}: {error}")
         self._refresh_game_profiles_status(active=self._active_game_profile)
+        return True
 
     def _refresh_game_profiles_status(self, active=None):
         if not hasattr(self, "game_profiles_status"):
@@ -3327,7 +3354,13 @@ class AudioLabWindow(QMainWindow):
                 self.apply_headroom_btn.setText(f"Apply recommended headroom ({recommended:.1f} dB)")
 
     def _load_profile_into_ui(self, profile: EqualizerProfile, *, status: str | None = None):
-        self.profile = profile
+        # Editor works on its own copy; saved profiles in self.profiles are not
+        # mutated by slider edits until save_profile() is clicked.
+        self.profile = deepcopy(profile)
+        self._temporary_baseline = None
+        if (profile.source in {"game_template", "game_auto", "bypass"}
+                and not any(self._is_same_profile(p, profile) for p in self.profiles)):
+            self._temporary_baseline = self.profile.to_dict()
         self._refresh_profile_choices(profile.name)
         self._reload_band_rows()
         for slider, gain in zip(self.sliders, profile.graphic_gains):
@@ -3338,6 +3371,7 @@ class AudioLabWindow(QMainWindow):
         if hasattr(self, "apo_target_pattern"):
             self.apo_target_pattern.setText(getattr(profile, "apo_device_pattern", ""))
             self._refresh_apo_devices()
+        self._update_dirty_indicator()
         if status:
             self._schedule_auto_apply(status)
 
@@ -3381,6 +3415,7 @@ class AudioLabWindow(QMainWindow):
         self.visualizer_page = VisualizerPage(
             target_sink_getter=self._pw_selected_output,
             pipewire_enabled=self._pipewire,
+            engine_running_getter=lambda: bool((self._last_pipewire_status or {}).get("running")),
         )
         return self.visualizer_page
 
@@ -3708,6 +3743,59 @@ class AudioLabWindow(QMainWindow):
     def _is_same_profile(self, left: EqualizerProfile, right: EqualizerProfile) -> bool:
         return left.device_id == right.device_id and left.name == right.name
 
+    def _has_unsaved_changes(self) -> bool:
+        """True when the editor holds edits that are not in self.profiles."""
+        profile = getattr(self, "profile", None)
+        if profile is None:
+            return False
+        if (getattr(profile, "source", "") == "bypass"
+                or getattr(self, "_bypass_restore_profile", None) is not None):
+            return False
+        current = profile.to_dict()
+        if self._temporary_baseline is not None and current == self._temporary_baseline:
+            return False
+        saved = next((p for p in self.profiles if self._is_same_profile(p, profile)), None)
+        if saved is not None and saved.to_dict() == current:
+            return False
+        return True
+
+    def _update_dirty_indicator(self):
+        label = getattr(self, "dirty_label", None)
+        if label is None:
+            return
+        dirty = self._has_unsaved_changes()
+        label.setVisible(dirty)
+        if dirty:
+            label.setText("Unsaved changes")
+            label.setStyleSheet(f"color: {self._theme['warning']}; font-weight: 600;")
+
+    def _confirm_leave_unsaved(self, action_text: str) -> bool:
+        """Ask whether to save or discard unsaved edits before they are replaced."""
+        if not self._has_unsaved_changes():
+            return True
+        answer = QMessageBox.question(
+            self, "Unsaved changes",
+            f"'{self.profile.name}' has unsaved changes.\n\n"
+            f"Do you want to save them before you {action_text}?\n\n"
+            "Yes: save and continue\nNo: discard the changes and continue\nCancel: stay here",
+            QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+            QMessageBox.Cancel)
+        if answer == QMessageBox.Cancel:
+            return False
+        if answer == QMessageBox.Yes:
+            self.save_profile(show_confirmation=False)
+        return True
+
+    def _select_profile_in_combo(self, name: str):
+        combo = getattr(self, "profile_choice", None)
+        if combo is None:
+            return
+        index = next((i for i in range(combo.count()) if combo.itemText(i) == name), -1)
+        if index >= 0:
+            combo.blockSignals(True)
+            combo.setCurrentIndex(index)
+            combo.blockSignals(False)
+
     def _unique_profile_name(self, desired: str, device_id: str) -> str:
         existing = {p.name.casefold() for p in self.profiles if p.device_id == device_id}
         if desired.casefold() not in existing:
@@ -3719,7 +3807,7 @@ class AudioLabWindow(QMainWindow):
                 return candidate
             suffix += 1
 
-    def save_profile(self):
+    def save_profile(self, *_args, show_confirmation: bool = True):
         found = next((i for i, p in enumerate(self.profiles)
                       if self._is_same_profile(p, self.profile)), None)
         if found is None:
@@ -3727,10 +3815,13 @@ class AudioLabWindow(QMainWindow):
         else:
             self.profiles[found] = deepcopy(self.profile)
         self.store.save(self.profiles)
+        self._temporary_baseline = self.profile.to_dict()
         self._refresh_profile_choices(self.profile.name)
         self._sync_native_bridge()
         self._schedule_auto_apply("Profile saved")
-        QMessageBox.information(self, "Saved", "Profile saved on this PC.")
+        self._update_dirty_indicator()
+        if show_confirmation:
+            QMessageBox.information(self, "Saved", "Profile saved on this PC.")
 
     def new_profile(self):
         name, ok = QInputDialog.getText(self, "New profile", "Profile name:", text="New profile")
