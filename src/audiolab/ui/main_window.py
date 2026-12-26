@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from PySide6.QtCore import QProcess, Qt, QThread, QUrl, Signal
 from PySide6.QtCore import QTimer
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPalette, QPixmap, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
     QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
@@ -85,6 +85,60 @@ def _set_slider_gain(slider, gain: float) -> None:
     slider.blockSignals(False)
 
 
+def _mix_palette_colors(first: QColor, second: QColor, first_weight: float) -> QColor:
+    weight = max(0.0, min(1.0, float(first_weight)))
+    return QColor(
+        round(first.red() * weight + second.red() * (1.0 - weight)),
+        round(first.green() * weight + second.green() * (1.0 - weight)),
+        round(first.blue() * weight + second.blue() * (1.0 - weight)),
+    )
+
+
+def _theme_colors(palette: QPalette | None = None) -> dict[str, str]:
+    """Stylesheet colors that follow the active Qt palette.
+
+    Light-theme values are the original fixed colors. Dark palettes (Breeze
+    Dark on KDE) get palette-derived surfaces and readable muted text instead
+    of light-only hex values painted onto a dark window.
+    """
+    if palette is None:
+        app = QApplication.instance()
+        palette = app.palette() if app is not None else None
+    if palette is None or palette.color(QPalette.ColorRole.Window).lightness() >= 128:
+        return {
+            "group_border": "#d8dee8",
+            "nav_text": "#4a5568",
+            "nav_hover_bg": "#eef3fa",
+            "nav_hover_text": "#1f4e79",
+            "nav_checked": "#0b65c2",
+            "card_bg": "#f7f9fc",
+            "card_border": "#e1e6ee",
+            "muted": "#5f6b7a",
+            "badge_bg": "#eef3fa",
+            "badge_text": "#35506f",
+            "warning": "#8a5a00",
+        }
+    window = palette.color(QPalette.ColorRole.Window)
+    text = palette.color(QPalette.ColorRole.Text)
+    button = palette.color(QPalette.ColorRole.Button)
+    mid = palette.color(QPalette.ColorRole.Mid)
+    highlight = palette.color(QPalette.ColorRole.Highlight)
+    muted = _mix_palette_colors(text, window, 0.68).name()
+    return {
+        "group_border": mid.name(),
+        "nav_text": muted,
+        "nav_hover_bg": button.name(),
+        "nav_hover_text": text.name(),
+        "nav_checked": highlight.name(),
+        "card_bg": button.name(),
+        "card_border": mid.name(),
+        "muted": muted,
+        "badge_bg": button.name(),
+        "badge_text": muted,
+        "warning": _mix_palette_colors(QColor("#f0b357"), window, 0.85).name(),
+    }
+
+
 def _wrapped_label(text: str = "", *, muted: bool = False, bold: bool = False) -> QLabel:
     """Word-wrapped label that never forces a wide horizontal scroll area."""
     label = QLabel(text)
@@ -92,7 +146,7 @@ def _wrapped_label(text: str = "", *, muted: bool = False, bold: bool = False) -
     label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
     styles = []
     if muted:
-        styles.append("color: #5f6b7a;")
+        styles.append(f"color: {_theme_colors()['muted']};")
     if bold:
         styles.append("font-weight: 600;")
     if styles:
@@ -247,39 +301,42 @@ class AudioLabWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("AudioLab Equalizer")
-        self.setStyleSheet("""
-            QGroupBox {
+        # Colors follow the active palette so Breeze Dark gets dark cards with
+        # readable text instead of light-only panels (light theme stays as-is).
+        self._theme = _theme_colors(self.palette())
+        self.setStyleSheet(f"""
+            QGroupBox {{
                 font-weight: 600;
-                border: 1px solid #d8dee8;
+                border: 1px solid {self._theme['group_border']};
                 border-radius: 8px;
                 margin-top: 10px;
                 padding: 8px 10px 8px 10px;
-            }
-            QGroupBox::title {
+            }}
+            QGroupBox::title {{
                 subcontrol-origin: margin;
                 subcontrol-position: top left;
                 left: 10px;
                 padding: 0 4px;
-            }
-            QPushButton { padding: 5px 10px; }
-            QPushButton#navButton {
+            }}
+            QPushButton {{ padding: 5px 10px; }}
+            QPushButton#navButton {{
                 background: transparent;
                 border: none;
                 border-bottom: 2px solid transparent;
                 border-radius: 0;
                 padding: 6px 10px;
                 font-weight: 600;
-                color: #4a5568;
-            }
-            QPushButton#navButton:hover { background: #eef3fa; color: #1f4e79; }
-            QPushButton#navButton:checked { color: #0b65c2; border-bottom: 2px solid #0b65c2; }
-            QComboBox, QLineEdit, QDoubleSpinBox { padding: 3px 6px; min-height: 22px; }
-            QCheckBox { spacing: 6px; }
-            QFrame#questionCard {
-                background: #f7f9fc;
-                border: 1px solid #e1e6ee;
+                color: {self._theme['nav_text']};
+            }}
+            QPushButton#navButton:hover {{ background: {self._theme['nav_hover_bg']}; color: {self._theme['nav_hover_text']}; }}
+            QPushButton#navButton:checked {{ color: {self._theme['nav_checked']}; border-bottom: 2px solid {self._theme['nav_checked']}; }}
+            QComboBox, QLineEdit, QDoubleSpinBox {{ padding: 3px 6px; min-height: 22px; }}
+            QCheckBox {{ spacing: 6px; }}
+            QFrame#questionCard {{
+                background: {self._theme['card_bg']};
+                border: 1px solid {self._theme['card_border']};
                 border-radius: 6px;
-            }
+            }}
         """)
         self._fit_to_screen()
         # Windows drives Equalizer APO; Linux drives the native PipeWire
@@ -356,13 +413,14 @@ class AudioLabWindow(QMainWindow):
         title = QLabel("AudioLab")
         title.setStyleSheet("font-size: 22px; font-weight: 700;")
         subtitle = QLabel("System-wide EQ (PipeWire)" if self._pipewire else "System-wide EQ (Equalizer APO bridge)")
-        subtitle.setStyleSheet("color: #5f6b7a;")
+        subtitle.setStyleSheet(f"color: {self._theme['muted']};")
         identity.addWidget(title)
         identity.addWidget(subtitle)
         top.addLayout(identity, 1)
         backend_badge = QLabel("PipeWire" if self._pipewire else "Equalizer APO")
         backend_badge.setStyleSheet(
-            "padding: 3px 9px; border-radius: 10px; background: #eef3fa; color: #35506f; font-weight: 600;")
+            f"padding: 3px 9px; border-radius: 10px; background: {self._theme['badge_bg']}; "
+            f"color: {self._theme['badge_text']}; font-weight: 600;")
         top.addWidget(backend_badge, 0, Qt.AlignTop)
         layout.addLayout(top)
 
@@ -503,16 +561,16 @@ class AudioLabWindow(QMainWindow):
         automation = QFrame()
         automation_layout = _compact_layout(QVBoxLayout(automation), (4, 0, 4, 0), 2)
         self.game_status = _wrapped_label("Automatic game switching is off.", muted=True)
-        self.game_status.setStyleSheet("color: #5f6b7a; font-size: 12px;")
+        self.game_status.setStyleSheet(f"color: {self._theme['muted']}; font-size: 12px;")
         automation_layout.addWidget(self.game_status)
 
         self.game_profiles_status = _wrapped_label("", muted=True)
-        self.game_profiles_status.setStyleSheet("color: #5f6b7a; font-size: 12px;")
+        self.game_profiles_status.setStyleSheet(f"color: {self._theme['muted']}; font-size: 12px;")
         automation_layout.addWidget(self.game_profiles_status)
         self._refresh_game_profiles_status()
 
         self.spotify_status = _wrapped_label("Automatic Spotify switching is off.", muted=True)
-        self.spotify_status.setStyleSheet("color: #5f6b7a; font-size: 12px;")
+        self.spotify_status.setStyleSheet(f"color: {self._theme['muted']}; font-size: 12px;")
         self.spotify_status.setVisible(self._pipewire)
         automation_layout.addWidget(self.spotify_status)
         layout.addWidget(automation)
@@ -3209,7 +3267,7 @@ class AudioLabWindow(QMainWindow):
         self.headroom_warning = QLabel("")
         self.headroom_warning.setWordWrap(True)
         self.headroom_warning.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
-        self.headroom_warning.setStyleSheet("color: #8a5a00;")
+        self.headroom_warning.setStyleSheet(f"color: {self._theme['warning']};")
         self.apply_headroom_btn = QPushButton("Apply recommended headroom")
         self.apply_headroom_btn.setToolTip("Set preamp to the suggested headroom value.")
         self.apply_headroom_btn.clicked.connect(self._auto_headroom)
