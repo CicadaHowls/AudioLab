@@ -1319,3 +1319,35 @@ def test_band_sliders_use_tenth_db_steps_and_keep_fractional_gains(qtbot, monkey
     window._nudge_bands([0], -1)
     assert window.profile.graphic_gains[0] == 0.5
     assert window.sliders[0].value() == 5
+
+
+def test_engine_drift_warning_shows_and_reapply_clears_it(qtbot, monkeypatch):
+    window, backend = _window(qtbot, monkeypatch)
+    window.apply_btn.click()
+    assert window.pw_drift_label.isHidden()
+    applied_before = len(backend.applied)
+
+    # Simulate the engine output being intercepted by another filter sink.
+    healthy_status = backend.status
+
+    def drifted_status():
+        status = healthy_status()
+        status["output_linked"] = False
+        status["output_link_targets"] = [HDMI_SINK]
+        return status
+
+    monkeypatch.setattr(pipewire_backend, "get_pipewire_status", drifted_status)
+    window._refresh_pipewire_status()
+
+    assert not window.pw_drift_label.isHidden()
+    text = window.pw_drift_label.text()
+    assert "Engine check:" in text
+    assert f"routed to {HDMI_SINK} instead of {HARDWARE_SINK}" in text
+    assert "Re-apply current profile" in text
+
+    # The existing Re-apply button repairs it; a healthy status hides the warning.
+    monkeypatch.setattr(pipewire_backend, "get_pipewire_status", backend.status)
+    window.pw_reapply_btn.click()
+
+    assert len(backend.applied) == applied_before + 1
+    assert window.pw_drift_label.isHidden()

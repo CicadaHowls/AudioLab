@@ -10,7 +10,7 @@ AudioLab is a desktop equalizer for headphones (starting with SteelSeries Arctis
 
 - **10-band graphic EQ** (+/-12 dB in 0.1 dB steps) with preamp/output gain, Auto headroom, clipping-risk warning, and Bypass/Restore.
 - **Advanced parametric EQ** (peaking bands) and a response graph.
-- **Live output visualizer (Linux/PipeWire):** a Visualizer page captures the selected output monitor and shows a log-spaced spectrum (60 Hz–16 kHz) with peak hold plus a waveform strip; it pauses automatically when the page or window is hidden.
+- **Live output visualizer (Linux/PipeWire):** a Visualizer page captures the selected output monitor (After EQ, or Before EQ at AudioLab's input) and shows a log-spaced spectrum (60 Hz–16 kHz) with a dBFS axis, peak hold, time-based smoothing/decay that looks the same at any frame rate, and a waveform strip. **Float on top** opens a small always-on-top copy so the spectrum stays visible over other apps; capture pauses automatically when both the page and the floating view are hidden.
 - **Guided Personalize flow (music-first, not a hearing test):** 9 plain-language questions (sub-bass, bass punch, warmth, vocals, presence, S/T harshness, treble detail, air, overall brightness) with 7-level answers. Creates a conservative starting profile you can fine-tune. Optional gentle tone previews and a built-in reference sample; **Live A/B (your music)** switches YOUR EQ vs flat while your own music plays.
 - **Game profile starter (transparent, no live game-audio analysis):** curated offline game/genre recommendations (Competitive FPS, Cinematic, Open-world RPG, Immersive FPS, Horror, Racing/vehicle sim, Survival/sandbox, Action/platformer, Fighting, Rhythm, Strategy/management/sim, MMO/co-op, Party/social, Puzzle/narrative, Balanced). Built-in recommendations include **Fortnite**, **World of Warships**, and **Metro series**. Can scan installed Steam/Epic/Heroic games (files/folders only) to prefill name/exe, or you can pick/browse an exe. Auto-switch is opt-in and matches process name only.
 - **Presets / import:** headset presets (including Arctis Nova 7 AutoEQ starting curve) and AutoEQ GraphicEQ.txt / ParametricEQ.txt import.
@@ -39,7 +39,16 @@ PYTHONPATH=src .venv/bin/python -m audiolab
 4. Verify: `systemctl --user is-active audiolab-eq.service`, `wpctl status | grep audiolab` (default sink is `audiolab.eq_input`, output `audiolab.eq_output` feeds the headset), and AudioLab's **Measure effect (tone)** should report PASS.
 5. CLI: `PYTHONPATH=src .venv/bin/python -m audiolab.integrations.pipewire {status,diagnose,apply,bypass,verify,devices,move-streams}`.
 
-Config lives in `~/.config/AudioLab/` (`profiles.json`, `game_rules.json`, `focus.json`, `pipewire/`). The World of Warships game rule matches the game executable (`WorldOfWarships.exe`, `WorldOfWarships64.exe`), the exact window title `World of Warships` and Wine window classes, with Steam app ID 552990 as a fallback, so it works whether WoWs is launched through Lutris/Wargaming Game Center or Steam.
+### Update (Linux)
+
+```bash
+bash scripts/upgrade_audiolab.sh --dry-run   # preview
+bash scripts/upgrade_audiolab.sh
+```
+
+The script fast-forwards the checkout (`git pull --ff-only`; refuses to pull when you have uncommitted changes), refreshes `.venv` only when `pyproject.toml` changed (or with `--install`), runs the offscreen test suite, and restarts the running AudioLab UI with a clean desktop-session environment. It never uses sudo and never stops the EQ engine (`audiolab-eq.service`); if tests fail the running UI is left alone. Options: `--skip-pull`, `--skip-tests`, `--no-restart`; the UI log is written to `~/.local/state/audiolab/ui.log`.
+
+Config lives in `~/.config/AudioLab/` (`profiles.json`, `game_rules.json`, `focus.json`, `pipewire/`). If another AudioLab window or an editor changes `profiles.json` while this window is open, saving still merges only the profile you changed instead of overwriting the rest of the file. The engine keeps its log bounded by rotating a large `engine.log` to `engine.log.1` / `.2`, and Troubleshooting shows an **Engine check** warning (with the existing **Re-apply current profile** button as the repair action) when the running engine's nodes, output link, default sink or service state drift from what was applied. The World of Warships game rule matches the game executable (`WorldOfWarships.exe`, `WorldOfWarships64.exe`), the exact window title `World of Warships` and Wine window classes, with Steam app ID 552990 as a fallback, so it works whether WoWs is launched through Lutris/Wargaming Game Center or Steam.
 
 ## Windows setup
 

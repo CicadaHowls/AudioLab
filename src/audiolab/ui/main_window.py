@@ -294,6 +294,7 @@ class AudioLabWindow(QMainWindow):
         self._last_pipewire_status: dict | None = None
         self.store = ProfileStore()
         self.profiles = self.store.load()
+        self._profiles_stamp = self.store.stamp()
         self.rule_store = GameRuleStore()
         self.game_rules = self.rule_store.load()
         self._migrate_legacy_game_rules()
@@ -627,6 +628,7 @@ class AudioLabWindow(QMainWindow):
         self.game_rules = rules
         try:
             self.store.save(self.profiles)
+            self._profiles_stamp = self.store.stamp()
             self.rule_store.save(self.game_rules)
         except OSError:
             pass
@@ -964,6 +966,12 @@ class AudioLabWindow(QMainWindow):
         self.pw_paths_label = _wrapped_label("")
         self.pw_paths_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         box_layout.addWidget(self.pw_paths_label)
+        # Shows when the running engine drifted from the expected audio path
+        # (missing nodes, wrong output link, default sink changed, ...).
+        self.pw_drift_label = _wrapped_label("")
+        self.pw_drift_label.setStyleSheet(f"color: {self._theme['warning']}; font-weight: 600;")
+        self.pw_drift_label.setVisible(False)
+        box_layout.addWidget(self.pw_drift_label)
         row = QGridLayout()
         row.setHorizontalSpacing(6)
         row.setVerticalSpacing(6)
@@ -971,7 +979,10 @@ class AudioLabWindow(QMainWindow):
         open_folder.setToolTip("Open the folder with the generated filter-chain config, state and engine log.")
         open_folder.clicked.connect(self._open_engine_folder)
         reapply = QPushButton("Re-apply current profile")
+        reapply.setToolTip(
+            "Repair a drifted audio path: reapply the current profile and restore the expected routing.")
         reapply.clicked.connect(self.apply_to_apo)
+        self.pw_reapply_btn = reapply
         move_apps = QPushButton("Move playing apps to AudioLab Equalizer")
         move_apps.setToolTip(
             "Re-route apps that are still playing to another output device (for example an old Easy Effects "
@@ -2482,6 +2493,16 @@ class AudioLabWindow(QMainWindow):
             if status.get("pid"):
                 lines.append(f"Engine PID: {status.get('pid')}")
             self.pw_paths_label.setText("\n".join(lines))
+        if hasattr(self, "pw_drift_label"):
+            try:
+                issues = pipewire_backend.detect_engine_drift(status)
+            except Exception:
+                issues = []
+            self.pw_drift_label.setVisible(bool(issues))
+            if issues:
+                self.pw_drift_label.setText(
+                    "Engine check: " + " ".join(issues)
+                    + " Click 'Re-apply current profile' to repair.")
         self._refresh_pipewire_devices(status)
         if status.get("running") and status.get("target_sink"):
             if status.get("target_present") is False:
@@ -3807,14 +3828,40 @@ class AudioLabWindow(QMainWindow):
                 return candidate
             suffix += 1
 
+    def _save_profiles_merged(self, mutate=None) -> list[EqualizerProfile]:
+        """Save profiles.json without clobbering edits made by another process.
+
+        If the file changed on disk since our last load/save (another AudioLab
+        window, a hand edit or a sync tool), reload it first and apply only the
+        requested single-profile change to the latest copy.
+        """
+        base = [deepcopy(p) for p in self.profiles]
+        if self.store.stamp() != self._profiles_stamp:
+            try:
+                on_disk = self.store.load()
+            except (OSError, ValueError, KeyError, TypeError):
+                on_disk = None
+            if on_disk is not None:
+                base = on_disk
+        if mutate is not None:
+            base = mutate(base)
+        self.store.save(base)
+        self._profiles_stamp = self.store.stamp()
+        return base
+
     def save_profile(self, *_args, show_confirmation: bool = True):
-        found = next((i for i, p in enumerate(self.profiles)
-                      if self._is_same_profile(p, self.profile)), None)
-        if found is None:
-            self.profiles.append(deepcopy(self.profile))
-        else:
-            self.profiles[found] = deepcopy(self.profile)
-        self.store.save(self.profiles)
+        target = deepcopy(self.profile)
+
+        def apply_change(profiles):
+            found = next((i for i, p in enumerate(profiles)
+                          if self._is_same_profile(p, target)), None)
+            if found is None:
+                profiles.append(deepcopy(target))
+            else:
+                profiles[found] = deepcopy(target)
+            return profiles
+
+        self.profiles = self._save_profiles_merged(apply_change)
         self._temporary_baseline = self.profile.to_dict()
         self._refresh_profile_choices(self.profile.name)
         self._sync_native_bridge()
@@ -3849,13 +3896,22 @@ class AudioLabWindow(QMainWindow):
         new_name = name.strip()
         if new_name.casefold() != current.name.casefold():
             new_name = self._unique_profile_name(new_name, current.device_id)
-        for profile in self.profiles:
-            if self._is_same_profile(profile, current):
-                profile.name = new_name
+        old_device, old_name = current.device_id, current.name
+
+        def apply_rename(profiles):
+            # Only the name changes; any external field edits to the same
+            # profile on disk are preserved.
+            for profile in profiles:
+                if profile.device_id == old_device and profile.name == old_name:
+                    profile.name = new_name
+            return profiles
+
+        self.profiles = self._save_profiles_merged(apply_rename)
         current.name = new_name
         if self._bypass_restore_profile is not None:
             self._bypass_restore_profile.name = new_name
-        self.store.save(self.profiles)
+        if self._temporary_baseline is not None:
+            self._temporary_baseline["name"] = new_name
         self._refresh_profile_choices(new_name)
         self._sync_native_bridge()
         self._schedule_auto_apply(f"Profile renamed: {new_name}")
@@ -3881,8 +3937,9 @@ class AudioLabWindow(QMainWindow):
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if answer != QMessageBox.Yes:
             return
-        self.profiles = [p for p in self.profiles if not self._is_same_profile(p, self.profile)]
-        self.store.save(self.profiles)
+        target = deepcopy(self.profile)
+        self.profiles = self._save_profiles_merged(
+            lambda profiles: [p for p in profiles if not self._is_same_profile(p, target)])
         replacement = next((p for p in self.profiles if p.device_id == self.device.currentData()),
                            EqualizerProfile("Default", self.device.currentData()))
         self._bypass_restore_profile = None

@@ -40,6 +40,14 @@ class ProfileStore:
         raw = json.loads(self.path.read_text(encoding="utf-8"))
         return [EqualizerProfile.from_dict(p) for p in raw]
 
+    def stamp(self) -> tuple[int, int, int] | None:
+        """Cheap fingerprint of profiles.json used to detect external edits."""
+        try:
+            info = self.path.stat()
+        except OSError:
+            return None
+        return (info.st_mtime_ns, info.st_size, info.st_ino)
+
     def save(self, profiles: list[EqualizerProfile]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temp = self.path.with_suffix(".tmp")

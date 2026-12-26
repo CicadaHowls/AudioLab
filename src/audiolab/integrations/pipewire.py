@@ -37,6 +37,8 @@ ENGINE_OUTPUT_NODE = "audiolab.eq_output"
 ENGINE_CONFIG_FILENAME = "audiolab-eq.conf"
 ENGINE_STATE_FILENAME = "state.json"
 ENGINE_LOG_FILENAME = "engine.log"
+ENGINE_LOG_MAX_BYTES = 512 * 1024
+ENGINE_LOG_BACKUPS = 2
 ENGINE_START_TIMEOUT = 5.0
 ENGINE_STOP_TIMEOUT = 3.0
 ENGINE_UNIT_NAME = "audiolab-eq.service"
@@ -569,6 +571,72 @@ def _atomic_write_text(path: Path, text: str) -> None:
     temp.replace(path)
 
 
+def rotate_engine_log(
+    log_path: Path | None = None,
+    *,
+    max_bytes: int = ENGINE_LOG_MAX_BYTES,
+    backups: int = ENGINE_LOG_BACKUPS,
+) -> bool:
+    """Keep ``engine.log`` bounded by shifting large logs to ``engine.log.1`` etc.
+
+    Called before the log is rewritten or the engine is (re)started, so a
+    crash-looping service cannot grow the log forever and the previous run's
+    log stays available for diagnostics.  Returns True when a rotation happened.
+    """
+    path = log_path or engine_log_path()
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return False
+    if size < max_bytes or backups < 1:
+        return False
+    try:
+        for index in range(backups, 1, -1):
+            older = path.with_name(f"{path.name}.{index - 1}")
+            target = path.with_name(f"{path.name}.{index}")
+            if older.exists():
+                older.replace(target)
+        path.replace(path.with_name(f"{path.name}.1"))
+    except OSError:
+        return False
+    return True
+
+
+def detect_engine_drift(status: dict[str, Any]) -> list[str]:
+    """Describe ways the engine's live audio path differs from what was applied.
+
+    The UI shows these as a warning next to the engine's "Re-apply current
+    profile" button; nothing here changes audio on its own.
+    """
+    issues: list[str] = []
+    if not status.get("available"):
+        return issues
+    if not status.get("running"):
+        if status.get("service_active"):
+            issues.append("The engine service is active but its process was not recognised.")
+        return issues
+    if not status.get("input_node_present") or not status.get("output_node_present"):
+        issues.append("The engine process is alive but its AudioLab Equalizer nodes are missing from PipeWire.")
+    target = status.get("target_sink")
+    if target and status.get("target_present") is False:
+        issues.append(f"Output device '{target}' is not connected. Plug it in and AudioLab re-applies automatically.")
+    elif (target and status.get("output_node_present") and status.get("output_linked") is False):
+        targets = [str(name) for name in (status.get("output_link_targets") or [])]
+        if targets:
+            issues.append(
+                f"The engine output is routed to {', '.join(targets)} instead of {target} "
+                "(another audio filter may be intercepting it)."
+            )
+        else:
+            issues.append(f"The engine output is not linked to {target}.")
+    if status.get("mode") == "service" and not status.get("service_enabled"):
+        issues.append("The user service is not enabled, so the EQ will not start after login.")
+    if (status.get("make_default") and not status.get("is_default_sink")
+            and status.get("default_sink")):
+        issues.append(f"Default output is '{status['default_sink']}', not AudioLab Equalizer.")
+    return issues
+
+
 def _load_state() -> dict[str, Any]:
     try:
         data = json.loads(engine_state_path().read_text(encoding="utf-8"))
@@ -736,6 +804,7 @@ def _launch_engine(config_path: Path, log_path: Path, profile_name: str) -> subp
         raise PipeWireError("pipewire is not installed")
     config_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    rotate_engine_log(log_path)
     log_file = open(log_path, "wb")
     try:
         log_file.write(
@@ -980,7 +1049,9 @@ def apply_profile(
         if use_service:
             # The service appends pipewire's own stdout/stderr to this file
             # (empty on a clean start); refresh the header so diagnostics never
-            # show a stale log from an earlier run or profile.
+            # show a stale log from an earlier run or profile. Keep a large
+            # previous log as engine.log.1 before replacing it.
+            rotate_engine_log(log_path)
             _atomic_write_text(
                 log_path,
                 f"# AudioLab PipeWire engine started {datetime.now().isoformat(timespec='seconds')}\n"
@@ -1175,6 +1246,7 @@ def _try_apply_in_place(
         except OSError:
             pass
         try:
+            rotate_engine_log()
             _atomic_write_text(
                 engine_log_path(),
                 f"# AudioLab PipeWire engine started {previous_state.get('applied_at') or 'earlier'}\n"

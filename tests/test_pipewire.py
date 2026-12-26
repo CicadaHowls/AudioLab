@@ -1179,3 +1179,111 @@ def test_wait_for_stream_target_polls_until_rerouted(monkeypatch):
     targets = pipewire._wait_for_stream_target(200, pipewire.ENGINE_INPUT_NODE, 1.0)
 
     assert targets == {pipewire.ENGINE_INPUT_NODE}
+
+
+def test_rotate_engine_log_shifts_large_logs_and_keeps_recent_small_ones():
+    log_path = pipewire.engine_log_path()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    first = b"first run\n" * 20
+    second = b"second run\n" * 20
+    log_path.write_bytes(first)
+
+    assert pipewire.rotate_engine_log(log_path, max_bytes=50) is True
+    assert not log_path.exists()  # rotated away, ready for a fresh log
+    backup1 = log_path.with_name(f"{log_path.name}.1")
+    assert backup1.read_bytes() == first
+    assert not log_path.with_name(f"{log_path.name}.2").exists()
+
+    log_path.write_bytes(second)
+    assert pipewire.rotate_engine_log(log_path, max_bytes=50) is True
+    assert backup1.read_bytes() == second
+    assert log_path.with_name(f"{log_path.name}.2").read_bytes() == first
+
+    small = b"small log\n"
+    log_path.write_bytes(small)
+    assert pipewire.rotate_engine_log(log_path, max_bytes=1024) is False
+    assert log_path.read_bytes() == small
+    assert backup1.read_bytes() == second  # untouched
+
+
+def test_apply_service_rotates_a_large_engine_log(monkeypatch):
+    state, _hardware = _install_fake_service(monkeypatch)
+    log_path = pipewire.engine_log_path()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    old_text = "# old engine run\n" + ("detail line\n" * 60000)
+    log_path.write_text(old_text, encoding="utf-8")
+    assert log_path.stat().st_size > pipewire.ENGINE_LOG_MAX_BYTES
+    profile = EqualizerProfile("Rotated", "arctis_nova_7", [1.0] + [0.0] * 9)
+
+    status = pipewire.apply_profile(profile, wait_seconds=0.5)
+
+    assert status["ok"] is True and state["active"]
+    new_text = log_path.read_text(encoding="utf-8")
+    assert "# Profile: Rotated (systemd user service)" in new_text
+    assert "detail line" not in new_text
+    backup = log_path.with_name(f"{log_path.name}.1")
+    assert backup.exists() and backup.read_text(encoding="utf-8") == old_text
+
+
+def _healthy_drift_status():
+    return {
+        "available": True,
+        "running": True,
+        "mode": "service",
+        "service_active": True,
+        "service_enabled": True,
+        "input_node_present": True,
+        "output_node_present": True,
+        "target_sink": "bluez_output.80_C3_BA_B7_4E_FA.1",
+        "target_present": True,
+        "output_link_targets": ["bluez_output.80_C3_BA_B7_4E_FA.1"],
+        "output_linked": True,
+        "make_default": True,
+        "is_default_sink": True,
+        "default_sink": pipewire.ENGINE_INPUT_NODE,
+    }
+
+
+def test_detect_engine_drift_is_quiet_for_a_healthy_engine():
+    assert pipewire.detect_engine_drift(_healthy_drift_status()) == []
+    assert pipewire.detect_engine_drift({"available": False}) == []
+
+
+def test_detect_engine_drift_reports_common_mismatches():
+    status = _healthy_drift_status()
+    status["input_node_present"] = False
+    assert any("nodes are missing" in issue for issue in pipewire.detect_engine_drift(status))
+
+    status = _healthy_drift_status()
+    status["target_present"] = False
+    assert any("not connected" in issue for issue in pipewire.detect_engine_drift(status))
+
+    status = _healthy_drift_status()
+    status["output_linked"] = False
+    status["output_link_targets"] = ["easyeffects_sink"]
+    issues = pipewire.detect_engine_drift(status)
+    assert any("routed to easyeffects_sink" in issue and "instead of" in issue for issue in issues)
+
+    status = _healthy_drift_status()
+    status["output_linked"] = False
+    status["output_link_targets"] = []
+    assert any("not linked to" in issue for issue in pipewire.detect_engine_drift(status))
+
+    status = _healthy_drift_status()
+    status["service_enabled"] = False
+    assert any("not enabled" in issue for issue in pipewire.detect_engine_drift(status))
+
+    status = _healthy_drift_status()
+    status["is_default_sink"] = False
+    status["default_sink"] = "alsa_output.pci-hdmi"
+    issues = pipewire.detect_engine_drift(status)
+    assert any("Default output is 'alsa_output.pci-hdmi'" in issue for issue in issues)
+
+    # A deliberately selected non-AudioLab default is only a drift when the
+    # applied profile asked to be the default.
+    status["make_default"] = False
+    assert pipewire.detect_engine_drift(status) == []
+
+    assert pipewire.detect_engine_drift(
+        {"available": True, "running": False, "service_active": True}
+    ) == ["The engine service is active but its process was not recognised."]

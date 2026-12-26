@@ -1,4 +1,6 @@
 import numpy as np
+import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication
 
@@ -8,10 +10,15 @@ from audiolab.ui.theme import theme_colors
 from audiolab.ui.visualizer import (
     BAND_COUNT,
     SAMPLE_RATE,
+    SPECTRUM_MAX_DB,
+    SPECTRUM_MIN_DB,
     WAVEFORM_POINTS,
     AudioVisualizerWidget,
     VisualizerPage,
+    advance_levels,
+    bar_to_db,
     compute_visualizer_frame,
+    db_to_bar,
 )
 
 
@@ -148,6 +155,121 @@ def test_visualizer_refresh_frame_leaves_buffer_clearable(qtbot, monkeypatch):
     page._refresh_frame()
     page._buffer.clear()  # must not raise BufferError
     assert page._buffer == bytearray()
+
+
+def test_spectrum_db_scale_maps_bars_to_dbfs_axis():
+    assert db_to_bar(SPECTRUM_MIN_DB) == 0.0
+    assert db_to_bar(SPECTRUM_MAX_DB) == 1.0
+    assert db_to_bar(-1000.0) == 0.0 and db_to_bar(0.0) == 1.0
+    for db in (-70, -40, -20, -5):
+        assert bar_to_db(db_to_bar(db)) == pytest.approx(db, abs=1e-9)
+    assert bar_to_db(0.0) == SPECTRUM_MIN_DB
+    assert bar_to_db(1.0) == SPECTRUM_MAX_DB
+
+    # A full-scale 440 Hz tone peaks near the top of the dBFS scale, not at 0 dB.
+    t = np.arange(4096) / SAMPLE_RATE
+    bars, _, _ = compute_visualizer_frame(0.99 * np.sin(2 * np.pi * 440 * t))
+    peak = float(np.max(bars))
+    assert peak > db_to_bar(-10.0)
+    assert bar_to_db(peak) > -12.0
+
+    # The painted axis labels render without errors.
+    widget = AudioVisualizerWidget()
+    widget.resize(640, 320)
+    bars = np.linspace(0.0, 1.0, BAND_COUNT)
+    widget.set_frame(bars, bars, np.zeros(WAVEFORM_POINTS), -18.0)
+    widget.show()
+    assert not widget.grab().isNull()
+    widget.reset()
+    widget.deleteLater()
+
+
+def test_advance_levels_is_frame_rate_independent():
+    ones = np.ones(4)
+    zeros = np.zeros(4)
+    # One 66 ms step vs two 33 ms steps decays the bars to the same level.
+    once, _ = advance_levels(zeros, ones, zeros, 0.066)
+    step1, _ = advance_levels(zeros, ones, zeros, 0.033)
+    step2, _ = advance_levels(zeros, step1, zeros, 0.033)
+    assert np.allclose(once, step2, rtol=1e-9)
+    # 33 ms ticks land on the old per-frame ~0.82 decay factor.
+    assert float(step1[0]) == pytest.approx(0.82, abs=0.005)
+
+    # Peaks hold above the bars and fall proportionally to elapsed time.
+    _, peaks_short = advance_levels(zeros, zeros, ones, 0.033)
+    _, peaks_long = advance_levels(zeros, zeros, ones, 0.066)
+    assert float(peaks_short[0]) == pytest.approx(1.0 - 0.015, abs=1e-3)
+    fall_short = 1.0 - float(peaks_short[0])
+    fall_long = 1.0 - float(peaks_long[0])
+    assert fall_long == pytest.approx(2.0 * fall_short, rel=1e-9)
+    assert not np.array_equal(peaks_short, step1)  # peak hold stays above decayed bars
+
+    # Attack is immediate; zero/negative dt leaves levels untouched.
+    attacked, peaks = advance_levels(ones, zeros, zeros, 0.033)
+    assert np.array_equal(attacked, ones) and np.array_equal(peaks, ones)
+    same, same_peaks = advance_levels(zeros, ones, ones, 0.0)
+    assert np.array_equal(same, ones) and np.array_equal(same_peaks, ones)
+
+
+def test_visualizer_float_window_is_always_on_top_and_mirrors_frames(qtbot, monkeypatch):
+    monkeypatch.setattr(visualizer.shutil, "which", lambda name: "/usr/bin/pw-cat")
+    page = VisualizerPage(pipewire_enabled=True)
+    qtbot.addWidget(page)
+    assert page.float_btn.isEnabled()
+
+    page.float_btn.click()
+    QApplication.processEvents()
+    float_window = page._float_window
+    assert float_window is not None and float_window.isVisible()
+    assert bool(float_window.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+    assert page.float_btn.text() == "Hide floating view"
+
+    bars = np.linspace(0.0, 1.0, BAND_COUNT)
+    page._bars = bars
+    page._peaks = bars
+    page._waveform = np.zeros(WAVEFORM_POINTS)
+    page._rms_db = -12.0
+    page._push_frame()
+    assert float_window.visualizer._live is True
+    assert float_window.visualizer._rms_db == -12.0
+    assert np.allclose(float_window.visualizer._bars, bars)
+
+    # Closing the floating view restores the button and drops the reference.
+    float_window.close()
+    QApplication.processEvents()
+    assert page._float_window is None
+    assert page.float_btn.text() == "Float on top"
+
+    # The toggle button also closes an open floating window.
+    page.float_btn.click()
+    QApplication.processEvents()
+    assert page._float_window is not None
+    page.float_btn.click()
+    QApplication.processEvents()
+    assert page._float_window is None
+
+
+def test_visualizer_keeps_capturing_when_page_hidden_but_floating(qtbot, monkeypatch):
+    monkeypatch.setattr(visualizer.shutil, "which", lambda name: "/usr/bin/pw-cat")
+    page = VisualizerPage(pipewire_enabled=True)
+    qtbot.addWidget(page)
+    stops = []
+    monkeypatch.setattr(page, "_stop_capture", lambda: stops.append(True))
+    page._process = object()  # simulate live capture without spawning pw-cat
+    page.show_float_window()
+    QApplication.processEvents()
+    assert page._float_window is not None and page._float_window.isVisible()
+
+    page.hide()
+    QApplication.processEvents()
+    assert stops == []  # the floating view keeps the capture alive
+
+    page._float_window.close()
+    QApplication.processEvents()
+    assert page._float_window is None
+    assert stops == [True]  # closing the float while hidden stops capture
+    page._process = None
+    page.shutdown()
 
 
 def test_visualizer_drains_pw_cat_stderr_for_capture_errors(qtbot, monkeypatch):
